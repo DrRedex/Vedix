@@ -1,0 +1,15 @@
+[package]
+name = "harness-llm"
+description = "Hybrid local/cloud LLM router, structured outputs, and token/cost accounting (stub)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+harness-core = { workspace = true }
+serde = { workspace = true }
