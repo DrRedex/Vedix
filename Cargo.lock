@@ -1560,10 +1560,15 @@ dependencies = [
 name = "harness-core"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "blake3",
  "chrono",
+ "jsonschema",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio-util",
  "uuid",
 ]
 
@@ -1578,6 +1583,8 @@ dependencies = [
 name = "harness-gui"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "axum",
  "chrono",
  "crossbeam-queue",
  "eframe",
@@ -1585,6 +1592,8 @@ dependencies = [
  "egui_commonmark",
  "egui_dock",
  "harness-core",
+ "harness-llm",
+ "harness-mcp",
  "harness-render",
  "harness-store",
  "parking_lot",
@@ -1593,6 +1602,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -1644,6 +1654,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-mcp-search"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "harness-core",
+ "harness-mcp",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "harness-render"
 version = "0.1.0"
 dependencies = [
@@ -1666,6 +1693,7 @@ dependencies = [
 name = "harness-store"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "blake3",
  "chrono",
  "harness-core",

@@ -5,6 +5,7 @@ pub mod config;
 pub mod error;
 pub mod events;
 pub mod jsonrpc;
+pub mod orchestrator_port;
 pub mod protocol;
 pub mod secrets;
 pub mod session;
@@ -20,6 +21,7 @@ pub use events::{
 pub use jsonrpc::{
     JsonRpcErrorObject, JsonRpcId, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
 };
+pub use orchestrator_port::McpHostStageAdapter;
 pub use protocol::{
     CallToolParams, CallToolResult, ImplementationInfo, InitializeParams, InitializeResult,
     ListResourcesResult, ListToolsResult, RegisteredTool, ResourceSpec, ToolCallOutcome,

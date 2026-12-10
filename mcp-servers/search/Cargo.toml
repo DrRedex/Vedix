@@ -1,0 +1,34 @@
+[package]
+name = "harness-mcp-search"
+description = "Prior-Art & Literature MCP server exposing live web, arXiv/Semantic Scholar, and patent search with normalized citation JSON and BibTeX"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "harness_mcp_search"
+path = "src/lib.rs"
+
+[[bin]]
+name = "harness-mcp-search"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { workspace = true }
+harness-core = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-std"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+harness-mcp = { workspace = true }

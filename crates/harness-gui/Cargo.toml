@@ -19,6 +19,7 @@ name = "eng-harness"
 path = "src/main.rs"
 
 [dependencies]
+async-trait = { workspace = true }
 chrono = { workspace = true }
 crossbeam-queue = "0.3"
 eframe = { version = "0.30", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
@@ -26,6 +27,8 @@ egui = "0.30"
 egui_commonmark = "0.19"
 egui_dock = "0.15"
 harness-core = { workspace = true }
+harness-llm = { workspace = true }
+harness-mcp = { workspace = true }
 harness-render = { workspace = true }
 harness-store = { workspace = true }
 parking_lot = "0.12"
@@ -33,7 +36,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true }
 tempfile = { workspace = true }

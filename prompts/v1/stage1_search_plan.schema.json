@@ -1,0 +1,28 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Stage1SearchPlan",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["web_queries", "academic_queries", "patent_queries", "rationale"],
+  "properties": {
+    "web_queries": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4,
+      "items": { "type": "string", "minLength": 2 }
+    },
+    "academic_queries": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4,
+      "items": { "type": "string", "minLength": 2 }
+    },
+    "patent_queries": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4,
+      "items": { "type": "string", "minLength": 2 }
+    },
+    "rationale": { "type": "string", "minLength": 1 }
+  }
+}

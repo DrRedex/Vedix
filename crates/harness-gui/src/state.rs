@@ -7,10 +7,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use egui_commonmark::CommonMarkCache;
-use harness_core::{ArtifactId, IterationId, MessageId, ProjectId, ThreadId};
+use harness_core::{
+    ArtifactId, IterationId, MessageId, PriorArtDisposition, ProjectId, TaskCriticalityTier,
+    ThreadId,
+};
 
 use crate::bridge::{
-    AppSnapshot, LogEntry, LogLevel, ParametricSourceSnapshot, StreamBuffers, TransparencyBlockId,
+    AppSnapshot, LogEntry, LogLevel, ParametricSourceSnapshot, StageCardsSnapshot, StreamBuffers,
+    TransparencyBlockId,
 };
 use crate::viewport::EntityId;
 
@@ -92,6 +96,92 @@ impl LogFilterState {
     }
 }
 
+/// Ephemeral user-edited state for Stage 0–3 structured Human Gate Approval Cards.
+#[derive(Debug, Clone, Default)]
+pub struct StageCardDraftState {
+    pub synced_stage0_hash: Option<String>,
+    pub synced_stage1_hash: Option<String>,
+    pub synced_stage2_hash: Option<String>,
+    pub synced_stage3_hash: Option<String>,
+
+    /// Stage 0 raw idea input & sign-off checklist.
+    pub stage0_idea_input: String,
+    pub stage0_locked_reqs: HashSet<String>,
+    pub stage0_locked_constraints: HashSet<String>,
+    pub stage0_notes: String,
+
+    /// Stage 1 prior-art disposition overrides & BibTeX preview toggle.
+    pub stage1_dispositions: HashMap<String, PriorArtDisposition>,
+    pub stage1_show_bibtex: bool,
+    pub stage1_rationale: String,
+
+    /// Stage 2 selected concept ID & rationale.
+    pub stage2_selected_concept_id: String,
+    pub stage2_rationale: String,
+
+    /// Stage 3 Criticality Matrix user overrides & ICD JSON preview toggle.
+    pub stage3_tier_overrides: HashMap<String, TaskCriticalityTier>,
+    pub stage3_override_reasons: HashMap<String, String>,
+    pub stage3_show_icd: bool,
+    pub stage3_rationale: String,
+
+    /// Optional custom version tag when revising an upstream stage card triggers `branch_iteration`.
+    pub upstream_branch_tag: String,
+}
+
+impl StageCardDraftState {
+    /// Seeds card draft selections whenever a new Stage 0–3 artifact revision arrives.
+    pub fn sync_from_snapshot(&mut self, cards: &StageCardsSnapshot) {
+        if self.synced_stage0_hash != cards.stage0_hash {
+            self.synced_stage0_hash = cards.stage0_hash.clone();
+            self.stage0_locked_reqs.clear();
+            self.stage0_locked_constraints.clear();
+            if let Some(s0) = &cards.stage0_intake {
+                for req in &s0.functional_requirements {
+                    self.stage0_locked_reqs.insert(req.id.clone());
+                }
+                for con in &s0.non_functional_constraints {
+                    if con.hard_limit {
+                        self.stage0_locked_constraints.insert(con.id.clone());
+                    }
+                }
+            }
+        }
+
+        if self.synced_stage1_hash != cards.stage1_hash {
+            self.synced_stage1_hash = cards.stage1_hash.clone();
+            self.stage1_dispositions.clear();
+            if let Some(s1) = &cards.stage1_prior_art {
+                for row in &s1.comparison_table {
+                    self.stage1_dispositions
+                        .insert(row.cite_key.clone(), row.recommendation);
+                }
+            }
+        }
+
+        if self.synced_stage2_hash != cards.stage2_hash {
+            self.synced_stage2_hash = cards.stage2_hash.clone();
+            if let Some(s2) = &cards.stage2_tradeoffs {
+                self.stage2_selected_concept_id = s2.recommended_concept_id.clone();
+            } else {
+                self.stage2_selected_concept_id.clear();
+            }
+        }
+
+        if self.synced_stage3_hash != cards.stage3_hash {
+            self.synced_stage3_hash = cards.stage3_hash.clone();
+            self.stage3_tier_overrides.clear();
+            self.stage3_override_reasons.clear();
+            if let Some(s3) = &cards.stage3_feasibility {
+                for entry in &s3.criticality_matrix {
+                    self.stage3_tier_overrides
+                        .insert(entry.task_id.clone(), entry.assigned_tier);
+                }
+            }
+        }
+    }
+}
+
 /// Ephemeral UI-thread state owned by [`crate::HarnessApp`].
 pub struct UiLocalState {
     /// Last observed navigation scope so switching project/iteration/thread resets stale UI state.
@@ -101,6 +191,8 @@ pub struct UiLocalState {
 
     /// Draft chat composer text per thread.
     pub chat_drafts: HashMap<ThreadId, String>,
+    /// Stage 0–3 structured approval card drafts (including Criticality Matrix overrides).
+    pub stage_cards: StageCardDraftState,
     /// Optional revision rationale input in the Stage Gate Bar.
     pub revision_rationale: String,
     /// Pending new branch tag input in the Stage Gate Bar.
@@ -138,6 +230,7 @@ impl Default for UiLocalState {
             tracked_iteration_id: None,
             tracked_thread_id: None,
             chat_drafts: HashMap::new(),
+            stage_cards: StageCardDraftState::default(),
             revision_rationale: String::new(),
             branch_version_tag: "v1.1".to_owned(),
             decision_ledger_open: true,
@@ -250,6 +343,9 @@ impl UiLocalState {
         if let Some(src) = &snapshot.active_source {
             self.sync_source_buffer(src);
         }
+
+        // Seed Stage 0–3 structured gate card drafts when new artifacts land.
+        self.stage_cards.sync_from_snapshot(&snapshot.stage_cards);
     }
 
     fn sync_source_buffer(&mut self, src: &ParametricSourceSnapshot) {

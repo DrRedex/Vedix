@@ -1,0 +1,120 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Stage0IntakeOutput",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "project_title",
+    "problem_statement",
+    "target_users_and_context",
+    "functional_requirements",
+    "non_functional_constraints",
+    "target_envelope",
+    "target_budget",
+    "assumptions",
+    "open_questions",
+    "recommended_search_seeds"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "project_title": { "type": "string", "minLength": 1 },
+    "problem_statement": { "type": "string", "minLength": 1 },
+    "target_users_and_context": { "type": "string", "minLength": 1 },
+    "functional_requirements": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "description", "priority", "verification_method"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "title": { "type": "string", "minLength": 1 },
+          "description": { "type": "string", "minLength": 1 },
+          "priority": { "type": "string", "enum": ["must", "should", "could"] },
+          "verification_method": { "type": "string", "minLength": 1 },
+          "target_metric": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "non_functional_constraints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "category", "description", "hard_limit"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "category": {
+            "type": "string",
+            "enum": [
+              "envelope",
+              "mass",
+              "power",
+              "thermal",
+              "cost",
+              "safety",
+              "regulatory",
+              "environmental",
+              "manufacturability",
+              "other"
+            ]
+          },
+          "description": { "type": "string", "minLength": 1 },
+          "hard_limit": { "type": "boolean" },
+          "numeric_limit": { "type": ["number", "null"] },
+          "unit": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "target_envelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["notes"],
+      "properties": {
+        "max_length_mm": { "type": ["number", "null"], "minimum": 0 },
+        "max_width_mm": { "type": ["number", "null"], "minimum": 0 },
+        "max_height_mm": { "type": ["number", "null"], "minimum": 0 },
+        "max_mass_g": { "type": ["number", "null"], "minimum": 0 },
+        "max_power_w": { "type": ["number", "null"], "minimum": 0 },
+        "notes": { "type": "string" }
+      }
+    },
+    "target_budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["currency", "notes"],
+      "properties": {
+        "bom_unit_cost_usd": { "type": ["number", "null"], "minimum": 0 },
+        "prototype_budget_usd": { "type": ["number", "null"], "minimum": 0 },
+        "target_volume_units": { "type": ["integer", "null"], "minimum": 1 },
+        "currency": { "type": "string", "minLength": 1 },
+        "notes": { "type": "string" }
+      }
+    },
+    "assumptions": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "open_questions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "question", "impact", "default_assumption"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "question": { "type": "string", "minLength": 1 },
+          "impact": { "type": "string", "minLength": 1 },
+          "default_assumption": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "recommended_search_seeds": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 2 }
+    }
+  }
+}

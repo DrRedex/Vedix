@@ -18,14 +18,19 @@ use std::thread::JoinHandle;
 use chrono::{DateTime, Utc};
 use crossbeam_queue::ArrayQueue;
 use harness_core::{
-    Artifact, ArtifactId, ArtifactKind, Blake3Hash, Decision, Domain, Iteration, IterationId,
-    IterationStatus, Message, MessageId, MessageRole, Project, ProjectId, Stage, StageFsm,
-    StageGateContext, Thread, ThreadId, TokenUsage, TransitionOutcome, Verification,
+    Artifact, ArtifactId, ArtifactKind, Blake3Hash, ContextAssembler, Decision, Domain, Iteration,
+    IterationId, IterationStatus, Message, MessageId, MessageRole, OrchestratorError,
+    PromptRegistry, Project, ProjectId, Stage, Stage0IntakeOutput, Stage1PriorArtOutput,
+    Stage2TradeoffsOutput, Stage3FeasibilityOutput, StageFsm, StageGateApproval, StageGateContext,
+    StageGateOutcome, StageLlmPort, StageLlmRequest, StageLlmResponse, StageMcpCall, StageMcpPort,
+    StageMcpResult, StageOrchestrator, StageOrchestratorConfig, Thread, ThreadId, TokenUsage,
+    TransitionOutcome, Verification,
 };
 use harness_store::{HarnessStore, NewArtifactBytes, NewDecision, NewMessage};
 use parking_lot::Mutex;
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::viewport::{EntityId, ViewportArtifact, ViewportPayload};
 
@@ -35,6 +40,93 @@ pub const UI_COMMAND_CAPACITY: usize = 256;
 pub const TOKEN_DELTA_CAPACITY: usize = 4_096;
 /// Maximum number of log lines retained in the bounded solver/verification ring buffer.
 pub const LOG_RING_CAPACITY: usize = 10_000;
+
+/// Optional WP3/WP5 orchestration dependencies supplied to [`RuntimeBridge::spawn_with_orchestrator`].
+#[derive(Clone)]
+pub struct OrchestrationPorts {
+    pub llm: Arc<dyn StageLlmPort>,
+    pub mcp: Arc<dyn StageMcpPort>,
+    pub prompt_registry: PromptRegistry,
+    pub orchestrator_config: StageOrchestratorConfig,
+}
+
+impl OrchestrationPorts {
+    /// Convenience constructor wiring concrete WP3 [`harness_llm::LlmRouter`] and
+    /// [`harness_mcp::McpHost`] handles directly into the GUI runtime bridge.
+    #[must_use]
+    pub fn from_wp3(
+        router: Arc<dyn harness_llm::LlmRouter>,
+        mcp_host: Arc<dyn harness_mcp::McpHost>,
+        prompt_registry: PromptRegistry,
+        orchestrator_config: StageOrchestratorConfig,
+    ) -> Self {
+        Self {
+            llm: Arc::new(harness_llm::LlmRouterStageAdapter::new(router)),
+            mcp: Arc::new(harness_mcp::McpHostStageAdapter::new(mcp_host)),
+            prompt_registry,
+            orchestrator_config,
+        }
+    }
+}
+
+/// Dyn-object wrapper implementing [`StageLlmPort`] for `Arc<dyn StageLlmPort>`.
+struct DynLlmPort(Arc<dyn StageLlmPort>);
+
+#[async_trait::async_trait]
+impl StageLlmPort for DynLlmPort {
+    async fn complete_structured_json(
+        &self,
+        request: StageLlmRequest,
+        cancel: CancellationToken,
+    ) -> Result<StageLlmResponse, OrchestratorError> {
+        self.0.complete_structured_json(request, cancel).await
+    }
+}
+
+/// Dyn-object wrapper implementing [`StageMcpPort`] for `Arc<dyn StageMcpPort>`.
+struct DynMcpPort(Arc<dyn StageMcpPort>);
+
+#[async_trait::async_trait]
+impl StageMcpPort for DynMcpPort {
+    async fn call_tool(
+        &self,
+        call: StageMcpCall,
+        cancel: CancellationToken,
+    ) -> Result<StageMcpResult, OrchestratorError> {
+        self.0.call_tool(call, cancel).await
+    }
+}
+
+/// No-op ports used for pure-store Human Gate & Branching operations when no LLM/MCP is attached.
+struct UnconfiguredPort;
+
+#[async_trait::async_trait]
+impl StageLlmPort for UnconfiguredPort {
+    async fn complete_structured_json(
+        &self,
+        _request: StageLlmRequest,
+        _cancel: CancellationToken,
+    ) -> Result<StageLlmResponse, OrchestratorError> {
+        Err(OrchestratorError::Llm(
+            "LLM router is not configured for this session".to_owned(),
+        ))
+    }
+}
+
+#[async_trait::async_trait]
+impl StageMcpPort for UnconfiguredPort {
+    async fn call_tool(
+        &self,
+        call: StageMcpCall,
+        _cancel: CancellationToken,
+    ) -> Result<StageMcpResult, OrchestratorError> {
+        Err(OrchestratorError::Mcp {
+            server: call.server_name,
+            tool: call.tool_name,
+            message: "MCP host is not configured for this session".to_owned(),
+        })
+    }
+}
 
 /// Configuration for bootstrapping the background runtime and persistence layer.
 #[derive(Debug, Clone)]
@@ -116,7 +208,17 @@ pub enum UiCommand {
     },
     CancelActiveGeneration(ThreadId),
 
-    // Stage Gate Bar
+    // Stage Gate Bar & WP5 Stage 0–3 Orchestration
+    RunStagePipeline {
+        iteration_id: IterationId,
+        stage: Stage,
+        prompt_input: Option<String>,
+    },
+    SubmitStageGateApproval {
+        iteration_id: IterationId,
+        approval: StageGateApproval,
+        branch_version_tag: Option<String>,
+    },
     ApproveAndAdvance {
         iteration_id: IterationId,
         stage: Stage,
@@ -243,11 +345,26 @@ impl Default for TelemetrySnapshot {
     }
 }
 
+/// Decoded Stage 0–3 structured outputs projected off-thread from BLAKE3 CAS for GUI gate cards.
+#[derive(Debug, Clone, Default)]
+pub struct StageCardsSnapshot {
+    pub stage0_hash: Option<String>,
+    pub stage0_intake: Option<Arc<Stage0IntakeOutput>>,
+    pub stage1_hash: Option<String>,
+    pub stage1_prior_art: Option<Arc<Stage1PriorArtOutput>>,
+    pub stage2_hash: Option<String>,
+    pub stage2_tradeoffs: Option<Arc<Stage2TradeoffsOutput>>,
+    pub stage3_hash: Option<String>,
+    pub stage3_feasibility: Option<Arc<Stage3FeasibilityOutput>>,
+}
+
 /// Immutable, structurally shared UI state snapshot published via `watch::Sender<Arc<AppSnapshot>>`.
 #[derive(Debug, Clone)]
 pub struct AppSnapshot {
     pub revision: u64,
     pub status_banner: Option<Arc<str>>,
+    pub orchestrator_configured: bool,
+    pub is_stage_running: bool,
 
     // Left Rail
     pub projects: Arc<[Project]>,
@@ -261,6 +378,7 @@ pub struct AppSnapshot {
 
     // Center-Left
     pub active_thread: Option<Arc<ThreadSnapshot>>,
+    pub stage_cards: StageCardsSnapshot,
     pub transparency_cache: Arc<HashMap<TransparencyBlockId, Arc<TransparencyPayload>>>,
     pub stage_gate: StageGateState,
 
@@ -279,6 +397,8 @@ impl Default for AppSnapshot {
         Self {
             revision: 0,
             status_banner: None,
+            orchestrator_configured: false,
+            is_stage_running: false,
             projects: Arc::from([]),
             active_project_id: None,
             iterations: Arc::from([]),
@@ -288,6 +408,7 @@ impl Default for AppSnapshot {
             active_thread_id: None,
             active_decisions: Arc::from([]),
             active_thread: None,
+            stage_cards: StageCardsSnapshot::default(),
             transparency_cache: Arc::new(HashMap::new()),
             stage_gate: StageGateState::default(),
             artifacts: Arc::from([]),
@@ -435,6 +556,25 @@ impl RuntimeBridge {
     /// Spawns a dedicated OS thread hosting a `tokio` runtime and opens `HarnessStore` off-thread.
     #[must_use]
     pub fn spawn(store_config: StoreConfig, egui_ctx: egui::Context) -> Self {
+        Self::spawn_inner(store_config, None, egui_ctx)
+    }
+
+    /// Spawns the background runtime wired with WP3/WP5 LLM & MCP orchestration ports.
+    #[must_use]
+    pub fn spawn_with_orchestrator(
+        store_config: StoreConfig,
+        ports: OrchestrationPorts,
+        egui_ctx: egui::Context,
+    ) -> Self {
+        Self::spawn_inner(store_config, Some(ports), egui_ctx)
+    }
+
+    #[must_use]
+    fn spawn_inner(
+        store_config: StoreConfig,
+        ports: Option<OrchestrationPorts>,
+        egui_ctx: egui::Context,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<UiCommand>(UI_COMMAND_CAPACITY);
         let initial_snapshot = Arc::new(AppSnapshot::default());
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
@@ -462,7 +602,15 @@ impl RuntimeBridge {
                 };
 
                 rt.block_on(async move {
-                    run_backend_loop(store_config, cmd_rx, snapshot_tx, streams_bg, egui_ctx).await;
+                    run_backend_loop(
+                        store_config,
+                        ports,
+                        cmd_rx,
+                        snapshot_tx,
+                        streams_bg,
+                        egui_ctx,
+                    )
+                    .await;
                 });
             })
             .ok();
@@ -526,7 +674,11 @@ impl Drop for RuntimeBridge {
 
 /// Internal mutable state owned exclusively by the background `tokio` runtime task.
 struct BackendState {
-    store: HarnessStore,
+    store: Arc<HarnessStore>,
+    orchestrator: Option<Arc<StageOrchestrator<HarnessStore, DynLlmPort, DynMcpPort>>>,
+    gate_orchestrator: StageOrchestrator<HarnessStore, UnconfiguredPort, UnconfiguredPort>,
+    active_cancel: Option<CancellationToken>,
+    is_stage_running: bool,
     revision: u64,
     viewport_revision: u64,
     active_project_id: Option<ProjectId>,
@@ -537,12 +689,14 @@ struct BackendState {
     active_viewport_artifact_id: Option<ArtifactId>,
     cached_source: Option<(ArtifactId, Blake3Hash, Arc<ParametricSourceSnapshot>)>,
     cached_viewport: Option<(ArtifactId, Blake3Hash, Arc<ViewportArtifact>)>,
+    cached_stage_cards: StageCardsSnapshot,
     transparency_cache: HashMap<TransparencyBlockId, Arc<TransparencyPayload>>,
     status_banner: Option<Arc<str>>,
 }
 
 async fn run_backend_loop(
     config: StoreConfig,
+    ports: Option<OrchestrationPorts>,
     mut cmd_rx: mpsc::Receiver<UiCommand>,
     snapshot_tx: watch::Sender<Arc<AppSnapshot>>,
     streams: Arc<StreamBuffers>,
@@ -563,7 +717,7 @@ async fn run_backend_loop(
     };
 
     let store = match store_result {
-        Ok(store) => store,
+        Ok(store) => Arc::new(store),
         Err(err) => {
             streams.verification_logs.push(
                 LogLevel::Error,
@@ -581,8 +735,29 @@ async fn run_backend_loop(
         }
     };
 
+    let orchestrator = ports.map(|p| {
+        Arc::new(StageOrchestrator::with_config(
+            Arc::clone(&store),
+            Arc::new(DynLlmPort(p.llm)),
+            Arc::new(DynMcpPort(p.mcp)),
+            ContextAssembler::new(p.prompt_registry),
+            p.orchestrator_config,
+        ))
+    });
+
+    let gate_orchestrator = StageOrchestrator::new(
+        Arc::clone(&store),
+        Arc::new(UnconfiguredPort),
+        Arc::new(UnconfiguredPort),
+        ContextAssembler::new(PromptRegistry::bundled_v1()),
+    );
+
     let mut state = BackendState {
         store,
+        orchestrator,
+        gate_orchestrator,
+        active_cancel: None,
+        is_stage_running: false,
         revision: 0,
         viewport_revision: 0,
         active_project_id: None,
@@ -593,6 +768,7 @@ async fn run_backend_loop(
         active_viewport_artifact_id: None,
         cached_source: None,
         cached_viewport: None,
+        cached_stage_cards: StageCardsSnapshot::default(),
         transparency_cache: HashMap::new(),
         status_banner: None,
     };
@@ -605,21 +781,68 @@ async fn run_backend_loop(
         );
     }
 
+    let (stage_done_tx, mut stage_done_rx) =
+        mpsc::channel::<Result<(Stage, String), String>>(16);
+
     publish_snapshot(&mut state, &snapshot_tx, &streams, &egui_ctx).await;
 
-    while let Some(first_cmd) = cmd_rx.recv().await {
-        let mut dirty = handle_command(&mut state, first_cmd, &streams, &egui_ctx).await;
-        // Coalesce burst commands before rebuilding and publishing AppSnapshot.
-        while let Ok(next_cmd) = cmd_rx.try_recv() {
-            if handle_command(&mut state, next_cmd, &streams, &egui_ctx).await {
-                dirty = true;
+    loop {
+        tokio::select! {
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(first_cmd) = maybe_cmd else {
+                    break;
+                };
+                let mut dirty = handle_command(
+                    &mut state,
+                    first_cmd,
+                    &stage_done_tx,
+                    &streams,
+                    &egui_ctx,
+                ).await;
+                // Coalesce burst commands before rebuilding and publishing AppSnapshot.
+                while let Ok(next_cmd) = cmd_rx.try_recv() {
+                    if handle_command(
+                        &mut state,
+                        next_cmd,
+                        &stage_done_tx,
+                        &streams,
+                        &egui_ctx,
+                    ).await {
+                        dirty = true;
+                    }
+                }
+                if dirty {
+                    publish_snapshot(&mut state, &snapshot_tx, &streams, &egui_ctx).await;
+                }
             }
-        }
-        if dirty {
-            publish_snapshot(&mut state, &snapshot_tx, &streams, &egui_ctx).await;
+            Some(stage_outcome) = stage_done_rx.recv() => {
+                state.is_stage_running = false;
+                state.active_cancel = None;
+                match stage_outcome {
+                    Ok((stage, summary)) => {
+                        streams.verification_logs.push(
+                            LogLevel::Info,
+                            "orchestrator",
+                            format!("Completed {}: {summary}", stage.title()),
+                        );
+                    }
+                    Err(err_msg) => {
+                        state.status_banner = Some(Arc::from(err_msg.clone()));
+                        streams.verification_logs.push(
+                            LogLevel::Error,
+                            "orchestrator",
+                            err_msg,
+                        );
+                    }
+                }
+                publish_snapshot(&mut state, &snapshot_tx, &streams, &egui_ctx).await;
+            }
         }
     }
 
+    if let Some(cancel) = state.active_cancel.take() {
+        cancel.cancel();
+    }
     state.store.close().await;
 }
 
@@ -743,6 +966,7 @@ async fn select_iteration_internal(
 async fn handle_command(
     state: &mut BackendState,
     cmd: UiCommand,
+    stage_done_tx: &mpsc::Sender<Result<(Stage, String), String>>,
     streams: &StreamBuffers,
     egui_ctx: &egui::Context,
 ) -> bool {
@@ -906,14 +1130,223 @@ async fn handle_command(
             true
         }
         UiCommand::CancelActiveGeneration(thread_id) => {
-            // TODO(WP3): Signal active `harness-llm` cancellation token for `thread_id`.
+            if let Some(cancel) = state.active_cancel.take() {
+                cancel.cancel();
+                state.is_stage_running = false;
+            }
             streams.verification_logs.push(
                 LogLevel::Info,
                 "llm",
                 format!("Cancel requested for thread {thread_id}"),
             );
             egui_ctx.request_repaint();
-            had_banner
+            true
+        }
+        UiCommand::RunStagePipeline {
+            iteration_id,
+            stage,
+            prompt_input,
+        } => {
+            let Some(orch) = state.orchestrator.clone() else {
+                state.status_banner = Some(Arc::from(
+                    "LLM/MCP orchestrator is not configured for this session.",
+                ));
+                return true;
+            };
+            if state.is_stage_running {
+                state.status_banner = Some(Arc::from("A stage pipeline run is already in progress."));
+                return true;
+            }
+
+            let thread_id = if let Some(tid) = state.active_thread_id {
+                tid
+            } else {
+                match state
+                    .store
+                    .list_threads_for_iteration(iteration_id, Some(stage))
+                    .await
+                {
+                    Ok(threads) if !threads.is_empty() => threads[0].id,
+                    _ => match state
+                        .store
+                        .create_thread(iteration_id, stage, Domain::System, stage.title())
+                        .await
+                    {
+                        Ok(t) => {
+                            state.active_thread_id = Some(t.id);
+                            t.id
+                        }
+                        Err(err) => {
+                            state.status_banner =
+                                Some(Arc::from(format!("Failed to create stage thread: {err}")));
+                            return true;
+                        }
+                    },
+                }
+            };
+
+            let cancel = CancellationToken::new();
+            state.active_cancel = Some(cancel.clone());
+            state.is_stage_running = true;
+
+            streams.verification_logs.push(
+                LogLevel::Info,
+                "orchestrator",
+                format!("Starting {} pipeline on iteration {iteration_id}", stage.title()),
+            );
+
+            let done_tx = stage_done_tx.clone();
+            let store_ref = Arc::clone(&state.store);
+            tokio::spawn(async move {
+                let res: Result<(Stage, String), String> = match stage {
+                    Stage::Intake => {
+                        let idea = match prompt_input.filter(|s| !s.trim().is_empty()) {
+                            Some(text) => text,
+                            None => store_ref
+                                .list_messages_for_thread(thread_id)
+                                .await
+                                .ok()
+                                .and_then(|msgs| {
+                                    msgs.into_iter()
+                                        .rev()
+                                        .find(|m| m.role == MessageRole::User)
+                                        .map(|m| m.content)
+                                })
+                                .unwrap_or_else(|| {
+                                    "Define initial engineering requirements and constraints."
+                                        .to_owned()
+                                }),
+                        };
+                        orch.run_stage0_intake(iteration_id, thread_id, idea, None, cancel)
+                            .await
+                            .map(|r| {
+                                (
+                                    Stage::Intake,
+                                    format!(
+                                        "{} requirements, {} constraints",
+                                        r.output.functional_requirements.len(),
+                                        r.output.non_functional_constraints.len()
+                                    ),
+                                )
+                            })
+                            .map_err(|e| format!("Stage 0 failed: {e}"))
+                    }
+                    Stage::PriorArt => orch
+                        .run_stage1_prior_art(iteration_id, thread_id, prompt_input, None, cancel)
+                        .await
+                        .map(|r| {
+                            (
+                                Stage::PriorArt,
+                                format!("{} citations synthesized", r.output.citations.len()),
+                            )
+                        })
+                        .map_err(|e| format!("Stage 1 failed: {e}")),
+                    Stage::Modifications => orch
+                        .run_stage2_modifications(iteration_id, thread_id, prompt_input, cancel)
+                        .await
+                        .map(|r| {
+                            (
+                                Stage::Modifications,
+                                format!(
+                                    "{} concepts (recommended: {})",
+                                    r.output.concepts.len(),
+                                    r.output.recommended_concept_id
+                                ),
+                            )
+                        })
+                        .map_err(|e| format!("Stage 2 failed: {e}")),
+                    Stage::Feasibility => orch
+                        .run_stage3_feasibility(iteration_id, thread_id, prompt_input, cancel)
+                        .await
+                        .map(|r| {
+                            (
+                                Stage::Feasibility,
+                                format!(
+                                    "verdict={:?}, {} criticality tasks",
+                                    r.output.feasibility_verdict,
+                                    r.output.criticality_matrix.len()
+                                ),
+                            )
+                        })
+                        .map_err(|e| format!("Stage 3 failed: {e}")),
+                    other => Err(format!(
+                        "RunStagePipeline supports Stages 0–3; got {}",
+                        other.title()
+                    )),
+                };
+                let _ = done_tx.send(res).await;
+            });
+
+            true
+        }
+        UiCommand::SubmitStageGateApproval {
+            iteration_id,
+            approval,
+            branch_version_tag,
+        } => {
+            match state
+                .gate_orchestrator
+                .submit_stage_gate(iteration_id, approval, branch_version_tag)
+                .await
+            {
+                Ok(StageGateOutcome::ApprovedAndAdvanced {
+                    iteration,
+                    decision,
+                    next_stage,
+                    next_thread_id,
+                }) => {
+                    state.active_iteration_id = Some(iteration.id);
+                    state.selected_stage = iteration.current_stage;
+                    if let Some(tid) = next_thread_id {
+                        state.active_thread_id = Some(tid);
+                    }
+                    streams.verification_logs.push(
+                        LogLevel::Info,
+                        "gate",
+                        format!(
+                            "Committed Ledger decision `{}` → advanced to {:?}",
+                            decision.title, next_stage
+                        ),
+                    );
+                }
+                Ok(StageGateOutcome::BranchedAndAdvanced {
+                    parent_iteration_id,
+                    new_iteration,
+                    branch_stage,
+                    decision,
+                    superseded_decision_id,
+                    next_stage,
+                    next_thread_id,
+                }) => {
+                    state.active_iteration_id = Some(new_iteration.id);
+                    state.selected_stage = new_iteration.current_stage;
+                    state.transparency_cache.clear();
+                    if let Some(tid) = next_thread_id {
+                        state.active_thread_id = Some(tid);
+                    }
+                    streams.verification_logs.push(
+                        LogLevel::Info,
+                        "gate",
+                        format!(
+                            "Upstream revision at {} froze {parent_iteration_id} and branched `{}` (decision `{}`, supersedes {:?}) → queued {:?}",
+                            branch_stage.title(),
+                            new_iteration.version_tag,
+                            decision.title,
+                            superseded_decision_id,
+                            next_stage
+                        ),
+                    );
+                }
+                Err(err) => {
+                    state.status_banner = Some(Arc::from(format!("Gate submission failed: {err}")));
+                    streams.verification_logs.push(
+                        LogLevel::Warn,
+                        "gate",
+                        format!("Gate submission failed: {err}"),
+                    );
+                }
+            }
+            true
         }
         UiCommand::ApproveAndAdvance {
             iteration_id,
@@ -1276,9 +1709,14 @@ async fn publish_snapshot(
         }
     }
 
+    // Load Stage 0–3 structured outputs off-thread from CAS (cached by BLAKE3 hash).
+    let stage_cards = refresh_stage_cards_cache(state, &artifacts).await;
+
     let snapshot = Arc::new(AppSnapshot {
         revision: state.revision,
         status_banner: state.status_banner.clone(),
+        orchestrator_configured: state.orchestrator.is_some(),
+        is_stage_running: state.is_stage_running,
         projects: Arc::from(projects),
         active_project_id: state.active_project_id,
         iterations: Arc::from(iterations),
@@ -1288,6 +1726,7 @@ async fn publish_snapshot(
         active_thread_id: state.active_thread_id,
         active_decisions: Arc::from(active_decisions),
         active_thread,
+        stage_cards,
         transparency_cache: Arc::new(state.transparency_cache.clone()),
         stage_gate,
         artifacts: Arc::from(artifacts),
@@ -1348,6 +1787,93 @@ fn compute_stage_gate(
         active_decision_count: stage_decisions.len(),
         unwaived_failures,
     }
+}
+
+async fn refresh_stage_cards_cache(
+    state: &mut BackendState,
+    artifacts: &[Artifact],
+) -> StageCardsSnapshot {
+    // Stage 0
+    if let Some(art) = artifacts
+        .iter()
+        .rev()
+        .find(|a| a.stage == Stage::Intake && a.kind == ArtifactKind::IntakeSpec)
+    {
+        let h = art.blake3_hash.as_str();
+        if state.cached_stage_cards.stage0_hash.as_deref() != Some(h) {
+            if let Ok(bytes) = state.store.read_cas_bytes(&art.blake3_hash).await {
+                if let Ok(parsed) = serde_json::from_slice::<Stage0IntakeOutput>(&bytes) {
+                    state.cached_stage_cards.stage0_hash = Some(h.to_owned());
+                    state.cached_stage_cards.stage0_intake = Some(Arc::new(parsed));
+                }
+            }
+        }
+    } else {
+        state.cached_stage_cards.stage0_hash = None;
+        state.cached_stage_cards.stage0_intake = None;
+    }
+
+    // Stage 1
+    if let Some(art) = artifacts
+        .iter()
+        .rev()
+        .find(|a| a.stage == Stage::PriorArt && a.kind == ArtifactKind::PriorArtBrief)
+    {
+        let h = art.blake3_hash.as_str();
+        if state.cached_stage_cards.stage1_hash.as_deref() != Some(h) {
+            if let Ok(bytes) = state.store.read_cas_bytes(&art.blake3_hash).await {
+                if let Ok(parsed) = serde_json::from_slice::<Stage1PriorArtOutput>(&bytes) {
+                    state.cached_stage_cards.stage1_hash = Some(h.to_owned());
+                    state.cached_stage_cards.stage1_prior_art = Some(Arc::new(parsed));
+                }
+            }
+        }
+    } else {
+        state.cached_stage_cards.stage1_hash = None;
+        state.cached_stage_cards.stage1_prior_art = None;
+    }
+
+    // Stage 2
+    if let Some(art) = artifacts
+        .iter()
+        .rev()
+        .find(|a| a.stage == Stage::Modifications && a.kind == ArtifactKind::TradeoffMatrix)
+    {
+        let h = art.blake3_hash.as_str();
+        if state.cached_stage_cards.stage2_hash.as_deref() != Some(h) {
+            if let Ok(bytes) = state.store.read_cas_bytes(&art.blake3_hash).await {
+                if let Ok(parsed) = serde_json::from_slice::<Stage2TradeoffsOutput>(&bytes) {
+                    state.cached_stage_cards.stage2_hash = Some(h.to_owned());
+                    state.cached_stage_cards.stage2_tradeoffs = Some(Arc::new(parsed));
+                }
+            }
+        }
+    } else {
+        state.cached_stage_cards.stage2_hash = None;
+        state.cached_stage_cards.stage2_tradeoffs = None;
+    }
+
+    // Stage 3
+    if let Some(art) = artifacts
+        .iter()
+        .rev()
+        .find(|a| a.stage == Stage::Feasibility && a.kind == ArtifactKind::FeasibilityReport)
+    {
+        let h = art.blake3_hash.as_str();
+        if state.cached_stage_cards.stage3_hash.as_deref() != Some(h) {
+            if let Ok(bytes) = state.store.read_cas_bytes(&art.blake3_hash).await {
+                if let Ok(parsed) = serde_json::from_slice::<Stage3FeasibilityOutput>(&bytes) {
+                    state.cached_stage_cards.stage3_hash = Some(h.to_owned());
+                    state.cached_stage_cards.stage3_feasibility = Some(Arc::new(parsed));
+                }
+            }
+        }
+    } else {
+        state.cached_stage_cards.stage3_hash = None;
+        state.cached_stage_cards.stage3_feasibility = None;
+    }
+
+    state.cached_stage_cards.clone()
 }
 
 fn is_editable_source_kind(kind: &ArtifactKind) -> bool {

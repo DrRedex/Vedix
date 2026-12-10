@@ -1,0 +1,100 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Stage1PriorArtOutput",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "executive_summary",
+    "state_of_the_art_brief_md",
+    "citations",
+    "comparison_table",
+    "key_gaps_and_opportunities",
+    "ip_and_freedom_to_operate_notes"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "executive_summary": { "type": "string", "minLength": 1 },
+    "state_of_the_art_brief_md": { "type": "string", "minLength": 1 },
+    "citations": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "cite_key",
+          "source_kind",
+          "title",
+          "authors",
+          "url",
+          "abstract_snippet",
+          "bibtex",
+          "relevance_score"
+        ],
+        "properties": {
+          "cite_key": { "type": "string", "minLength": 1 },
+          "source_kind": {
+            "type": "string",
+            "enum": ["web", "arxiv", "semantic_scholar", "patent", "standard", "open_source"]
+          },
+          "title": { "type": "string", "minLength": 1 },
+          "authors": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "year": { "type": ["integer", "null"], "minimum": 1900, "maximum": 2100 },
+          "venue_or_publisher": { "type": ["string", "null"] },
+          "url": { "type": "string", "minLength": 1 },
+          "identifier": { "type": ["string", "null"] },
+          "abstract_snippet": { "type": "string" },
+          "bibtex": { "type": "string", "minLength": 1 },
+          "relevance_score": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+        }
+      }
+    },
+    "comparison_table": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "source_kind",
+          "cite_key",
+          "key_architecture",
+          "strengths",
+          "limitations",
+          "recommendation",
+          "recommendation_rationale"
+        ],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "source_kind": {
+            "type": "string",
+            "enum": ["commercial_product", "academic_paper", "patent", "open_source_design"]
+          },
+          "cite_key": { "type": "string", "minLength": 1 },
+          "key_architecture": { "type": "string", "minLength": 1 },
+          "strengths": { "type": "array", "items": { "type": "string" } },
+          "limitations": { "type": "array", "items": { "type": "string" } },
+          "estimated_cost_usd": { "type": ["number", "null"], "minimum": 0 },
+          "estimated_mass_g": { "type": ["number", "null"], "minimum": 0 },
+          "estimated_power_w": { "type": ["number", "null"], "minimum": 0 },
+          "recommendation": {
+            "type": "string",
+            "enum": ["build_upon", "reference_only", "discard"]
+          },
+          "recommendation_rationale": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "key_gaps_and_opportunities": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "ip_and_freedom_to_operate_notes": { "type": "string" }
+  }
+}

@@ -1,0 +1,237 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Stage3FeasibilityOutput",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "feasibility_verdict",
+    "verdict_rationale",
+    "selected_concept_id",
+    "system_budgets",
+    "subsystems",
+    "initial_icd",
+    "criticality_matrix"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "feasibility_verdict": {
+      "type": "string",
+      "enum": ["feasible", "feasible_with_risks", "infeasible"]
+    },
+    "verdict_rationale": { "type": "string", "minLength": 1 },
+    "selected_concept_id": { "type": "string", "minLength": 1 },
+    "system_budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mass_budget_g", "power_budget_w", "cost_budget_usd"],
+      "properties": {
+        "mass_budget_g": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["allocated"],
+          "properties": {
+            "allocated": { "type": "number", "minimum": 0 },
+            "limit": { "type": ["number", "null"], "minimum": 0 },
+            "margin_pct": { "type": ["number", "null"] }
+          }
+        },
+        "power_budget_w": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["allocated"],
+          "properties": {
+            "allocated": { "type": "number", "minimum": 0 },
+            "limit": { "type": ["number", "null"], "minimum": 0 },
+            "margin_pct": { "type": ["number", "null"] }
+          }
+        },
+        "cost_budget_usd": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["allocated"],
+          "properties": {
+            "allocated": { "type": "number", "minimum": 0 },
+            "limit": { "type": ["number", "null"], "minimum": 0 },
+            "margin_pct": { "type": ["number", "null"] }
+          }
+        }
+      }
+    },
+    "subsystems": {
+      "type": "array",
+      "minItems": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "subsystem_id",
+          "name",
+          "domain",
+          "description",
+          "key_components_or_modules",
+          "mass_g",
+          "power_w",
+          "cost_usd",
+          "design_constraints",
+          "risks"
+        ],
+        "properties": {
+          "subsystem_id": { "type": "string", "minLength": 1 },
+          "name": { "type": "string", "minLength": 1 },
+          "domain": { "type": "string", "enum": ["mechanical", "pcb", "software"] },
+          "description": { "type": "string", "minLength": 1 },
+          "key_components_or_modules": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "mass_g": { "type": "number", "minimum": 0 },
+          "power_w": { "type": "number", "minimum": 0 },
+          "cost_usd": { "type": "number", "minimum": 0 },
+          "design_constraints": { "type": "array", "items": { "type": "string" } },
+          "risks": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "initial_icd": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "icd_version",
+        "mechanical_interfaces",
+        "electrical_interfaces",
+        "software_interfaces"
+      ],
+      "properties": {
+        "icd_version": { "type": "string", "minLength": 1 },
+        "mechanical_interfaces": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "from_subsystem",
+              "to_subsystem",
+              "envelope_mm",
+              "mounting_spec",
+              "tolerance_mm",
+              "notes"
+            ],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "name": { "type": "string", "minLength": 1 },
+              "from_subsystem": { "type": "string", "minLength": 1 },
+              "to_subsystem": { "type": "string", "minLength": 1 },
+              "envelope_mm": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": { "type": "number", "minimum": 0 }
+              },
+              "mounting_spec": { "type": "string" },
+              "tolerance_mm": { "type": "number", "minimum": 0 },
+              "notes": { "type": "string" }
+            }
+          }
+        },
+        "electrical_interfaces": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "from_subsystem",
+              "to_subsystem",
+              "voltage_v",
+              "max_current_a",
+              "connector_type",
+              "notes"
+            ],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "name": { "type": "string", "minLength": 1 },
+              "from_subsystem": { "type": "string", "minLength": 1 },
+              "to_subsystem": { "type": "string", "minLength": 1 },
+              "voltage_v": { "type": "number" },
+              "max_current_a": { "type": "number", "minimum": 0 },
+              "connector_type": { "type": "string" },
+              "signal_protocol": { "type": ["string", "null"] },
+              "notes": { "type": "string" }
+            }
+          }
+        },
+        "software_interfaces": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "producer_subsystem",
+              "consumer_subsystem",
+              "transport",
+              "schema_summary",
+              "notes"
+            ],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "name": { "type": "string", "minLength": 1 },
+              "producer_subsystem": { "type": "string", "minLength": 1 },
+              "consumer_subsystem": { "type": "string", "minLength": 1 },
+              "transport": { "type": "string" },
+              "rate_hz": { "type": ["number", "null"], "minimum": 0 },
+              "schema_summary": { "type": "string" },
+              "notes": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "criticality_matrix": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "task_id",
+          "subsystem_id",
+          "domain",
+          "task_name",
+          "failure_mode",
+          "failure_consequence",
+          "assigned_tier",
+          "recommended_checks",
+          "rationale"
+        ],
+        "properties": {
+          "task_id": { "type": "string", "minLength": 1 },
+          "subsystem_id": { "type": "string", "minLength": 1 },
+          "domain": { "type": "string", "enum": ["mechanical", "pcb", "software"] },
+          "task_name": { "type": "string", "minLength": 1 },
+          "failure_mode": { "type": "string", "minLength": 1 },
+          "failure_consequence": {
+            "type": "string",
+            "enum": ["minor", "moderate", "major", "catastrophic"]
+          },
+          "assigned_tier": {
+            "type": "string",
+            "enum": ["Tier1Fast", "Tier2Solver"]
+          },
+          "recommended_checks": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "rationale": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

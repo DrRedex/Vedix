@@ -403,6 +403,15 @@ impl HarnessTabViewer<'_> {
                         CommonMarkViewer::new().show(ui, &mut self.local.markdown_cache, text);
                     });
                 }
+
+                // Render interactive Stage 0–3 Structured Approval Card (including Criticality Matrix overrides).
+                ui.add_space(6.0);
+                crate::stage_cards::render_stage_approval_card(
+                    ui,
+                    self.snapshot,
+                    &mut self.local.stage_cards,
+                    self.bridge,
+                );
             });
 
         ui.separator();

@@ -1,11 +1,19 @@
 //! Core domain types, 7-stage human-gated FSM validator, structured Stage 5 waivers,
 //! and deterministic iteration diffing for the local engineering harness.
 
+pub mod context_assembler;
 pub mod diff;
 pub mod fsm;
 pub mod ids;
 pub mod models;
+pub mod orchestrator;
+pub mod prompt_registry;
+pub mod stage_schemas;
 
+pub use context_assembler::{
+    ApprovedUpstreamOutputs, AssembledStageContext, ContextAssembler, ContextAssemblerConfig,
+    ContextAssemblyError, CurrentStageInput, StageContextInput,
+};
 pub use diff::{
     ArtifactChange, ArtifactDiff, DecisionLedgerDiff, DecisionSupersession, IterationDiff,
     IterationSnapshot, VerificationChange, VerificationDiff,
@@ -20,6 +28,27 @@ pub use models::{
     CriticalityTier, Decision, Domain, IntegrationWaiver, Iteration, IterationStatus, Message,
     MessageRole, ModelParseError, Project, Stage, Thread, ThreadStatus, TokenUsage, Verification,
     VerificationStatus,
+};
+pub use orchestrator::{
+    deduplicate_citations, stage_primary_prompt_key, OrchestratorError, StageArtifactWrite,
+    StageDecisionWrite, StageGateOutcome, StageLlmPort, StageLlmRequest, StageLlmResponse,
+    StageLlmTaskHint, StageMcpCall, StageMcpPort, StageMcpResult, StageMessageWrite,
+    StageOrchestrator, StageOrchestratorConfig, StageRunResult, StageStorePort,
+    DEFAULT_SEARCH_MCP_SERVER,
+};
+pub use prompt_registry::{PromptKey, PromptRegistry, PromptRegistryError, PromptTemplate};
+pub use stage_schemas::{
+    extract_stage3_criticality_from_decisions, BudgetAllocation, CitationSourceKind,
+    ComplexityLevel, ConceptEnvelopeEstimate, ConstraintCategory, CriterionScore,
+    CriticalityMatrixEntry, CriticalityOverride, DesignConcept, ElectricalInterfaceSpec,
+    FailureConsequence, FeasibilityVerdict, FunctionalRequirement, InitialIcd,
+    MechanicalInterfaceSpec, NonFunctionalConstraint, NormalizedCitation, OpenQuestion,
+    PriorArtComparisonRow, PriorArtDisposition, PriorArtKind, PriorArtSelection,
+    RequirementPriority, SoftwareInterfaceSpec, Stage0GateApproval, Stage0IntakeOutput,
+    Stage1GateApproval, Stage1PriorArtOutput, Stage1SearchPlan, Stage2GateApproval,
+    Stage2TradeoffsOutput, Stage3FeasibilityOutput, Stage3GateApproval, StageGateApproval,
+    SubsystemSpec, SystemBudgets, TargetBudget, TargetEnvelope, TaskCriticalityTier,
+    TradeoffCriterion, TradeoffMatrixRow,
 };
 
 #[cfg(test)]

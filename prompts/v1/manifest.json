@@ -1,0 +1,31 @@
+{
+  "version": "v1",
+  "description": "Versioned system prompts and Draft-07 JSON schemas for Engineering Harness Stages 0–3",
+  "entries": {
+    "stage0_intake": {
+      "prompt_file": "stage0_intake.prompt.md",
+      "schema_file": "stage0_intake.schema.json",
+      "schema_name": "stage0_intake_output_v1"
+    },
+    "stage1_search_plan": {
+      "prompt_file": "stage1_search_plan.prompt.md",
+      "schema_file": "stage1_search_plan.schema.json",
+      "schema_name": "stage1_search_plan_v1"
+    },
+    "stage1_prior_art": {
+      "prompt_file": "stage1_prior_art.prompt.md",
+      "schema_file": "stage1_prior_art.schema.json",
+      "schema_name": "stage1_prior_art_output_v1"
+    },
+    "stage2_modifications": {
+      "prompt_file": "stage2_modifications.prompt.md",
+      "schema_file": "stage2_modifications.schema.json",
+      "schema_name": "stage2_modifications_output_v1"
+    },
+    "stage3_feasibility": {
+      "prompt_file": "stage3_feasibility.prompt.md",
+      "schema_file": "stage3_feasibility.schema.json",
+      "schema_name": "stage3_feasibility_output_v1"
+    }
+  }
+}

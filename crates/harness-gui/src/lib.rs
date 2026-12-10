@@ -6,19 +6,20 @@
 pub mod app;
 pub mod bridge;
 pub mod dock;
+pub mod stage_cards;
 pub mod state;
 pub mod viewport;
 pub mod wp4_slots;
 
 pub use app::HarnessApp;
 pub use bridge::{
-    AppSnapshot, LogEntry, LogLevel, LogRingBuffer, McpServerHealth, ParametricSourceSnapshot,
-    RuntimeBridge, StageGateState, StoreConfig, StreamBuffers, TelemetrySnapshot, ThreadMessageView,
-    ThreadSnapshot, TokenDelta, TransparencyBlockHeader, TransparencyBlockId, TransparencyKind,
-    TransparencyPayload, UiCommand,
+    AppSnapshot, LogEntry, LogLevel, LogRingBuffer, McpServerHealth, OrchestrationPorts,
+    ParametricSourceSnapshot, RuntimeBridge, StageCardsSnapshot, StageGateState, StoreConfig,
+    StreamBuffers, TelemetrySnapshot, ThreadMessageView, ThreadSnapshot, TokenDelta,
+    TransparencyBlockHeader, TransparencyBlockId, TransparencyKind, TransparencyPayload, UiCommand,
 };
 pub use dock::{default_dock_state, HarnessTabViewer, WorkbenchTab};
-pub use state::{LogFilterState, SourceEditorBuffer, UiLocalState};
+pub use state::{LogFilterState, SourceEditorBuffer, StageCardDraftState, UiLocalState};
 pub use viewport::{
     EntityId, PlaceholderViewportSlot, ViewportArtifact, ViewportError, ViewportEvent,
     ViewportFrameContext, ViewportKind, ViewportPaneId, ViewportPayload, ViewportRegistry,

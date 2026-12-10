@@ -7,6 +7,7 @@ pub mod config;
 pub mod error;
 pub mod events;
 pub mod gate;
+pub mod orchestrator_port;
 pub mod providers;
 pub mod router;
 pub mod secrets;
@@ -23,6 +24,7 @@ pub use error::{LlmError, LlmResult};
 pub use events::LlmTransparencyEvent;
 pub use gate::{DrainTimeout, LocalGateState, LocalInferenceGate, LocalInferencePauseGuard};
 pub use harness_core::TokenUsage;
+pub use orchestrator_port::LlmRouterStageAdapter;
 pub use router::{HybridLlmRouter, LlmRouter, LlmRouterExt};
 pub use secrets::{
     CredentialSource, DefaultSecretResolver, InMemoryKeychainBackend, KeychainBackend,
