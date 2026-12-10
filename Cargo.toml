@@ -27,6 +27,7 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 # Internal workspace crates
 harness-core = { path = "crates/harness-core" }
+harness-store = { path = "crates/harness-store" }
 
 # Core / Async / Serialization
 serde = { version = "1.0", features = ["derive"] }

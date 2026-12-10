@@ -1,0 +1,25 @@
+//! Pure-Rust native desktop workbench for the Engineering Harness (WP2).
+//!
+//! Zero webviews, zero blocking I/O on the `egui` render thread, and a clean [`ViewportSlot`]
+//! plugin boundary for WP4 `wgpu` 3D/2D/PDF renderers.
+
+pub mod app;
+pub mod bridge;
+pub mod dock;
+pub mod state;
+pub mod viewport;
+
+pub use app::HarnessApp;
+pub use bridge::{
+    AppSnapshot, LogEntry, LogLevel, LogRingBuffer, McpServerHealth, ParametricSourceSnapshot,
+    RuntimeBridge, StageGateState, StoreConfig, StreamBuffers, TelemetrySnapshot, ThreadMessageView,
+    ThreadSnapshot, TokenDelta, TransparencyBlockHeader, TransparencyBlockId, TransparencyKind,
+    TransparencyPayload, UiCommand,
+};
+pub use dock::{default_dock_state, HarnessTabViewer, WorkbenchTab};
+pub use state::{LogFilterState, SourceEditorBuffer, UiLocalState};
+pub use viewport::{
+    EntityId, PlaceholderViewportSlot, ViewportArtifact, ViewportError, ViewportEvent,
+    ViewportFrameContext, ViewportKind, ViewportPaneId, ViewportPayload, ViewportRegistry,
+    ViewportSlot,
+};

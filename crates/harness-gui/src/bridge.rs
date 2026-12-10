@@ -1,0 +1,1485 @@
+//! Decoupled UI ↔ Tokio runtime bridge.
+//!
+//! Architecture:
+//! - A dedicated OS thread owns the multi-threaded `tokio` runtime so the `egui` render thread
+//!   never blocks on SQLite, CAS filesystem I/O, LLM streaming, or verification subprocesses.
+//! - UI → Backend: bounded `tokio::sync::mpsc::Sender<UiCommand>` (`try_send` only).
+//! - Backend → UI State: `tokio::sync::watch::Receiver<Arc<AppSnapshot>>` (latest-state-wins,
+//!   O(1) `Arc` clone, structural sharing via `Arc<[T]>`).
+//! - Backend → UI Streams: lock-free `ArrayQueue<TokenDelta>` for live LLM/tool tokens and a
+//!   bounded `LogRingBuffer` (`parking_lot::Mutex` with `try_lock()` on UI thread) for solver logs.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use chrono::{DateTime, Utc};
+use crossbeam_queue::ArrayQueue;
+use harness_core::{
+    Artifact, ArtifactId, ArtifactKind, Blake3Hash, Decision, Domain, Iteration, IterationId,
+    IterationStatus, Message, MessageId, MessageRole, Project, ProjectId, Stage, StageFsm,
+    StageGateContext, Thread, ThreadId, TokenUsage, TransitionOutcome, Verification,
+};
+use harness_store::{HarnessStore, NewArtifactBytes, NewDecision, NewMessage};
+use parking_lot::Mutex;
+use serde_json::json;
+use tokio::sync::{mpsc, watch};
+
+use crate::viewport::{EntityId, ViewportArtifact, ViewportPayload};
+
+/// Capacity of the bounded UI → Backend command channel.
+pub const UI_COMMAND_CAPACITY: usize = 256;
+/// Capacity of the lock-free streaming token delta queue.
+pub const TOKEN_DELTA_CAPACITY: usize = 4_096;
+/// Maximum number of log lines retained in the bounded solver/verification ring buffer.
+pub const LOG_RING_CAPACITY: usize = 10_000;
+
+/// Configuration for bootstrapping the background runtime and persistence layer.
+#[derive(Debug, Clone)]
+pub enum StoreConfig {
+    /// Persistent SQLite WAL database + BLAKE3 CAS directory.
+    Persistent { db_path: PathBuf, cas_root: PathBuf },
+    /// In-memory SQLite database + CAS directory (useful for tests or ephemeral demo sessions).
+    InMemory { cas_root: PathBuf },
+}
+
+/// Identifies a collapsible inline Transparency Block attached to a [`Message`].
+///
+/// TODO(WP1/WP3): Replace with a first-class `TransparencyBlockId` once WP3 persists raw LLM
+/// prompt envelopes, MCP JSON-RPC frames, and tool stdout/stderr outside `Message::tool_calls_json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TransparencyBlockId {
+    pub message_id: MessageId,
+    pub index: usize,
+}
+
+/// Category of an inline Transparency Block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransparencyKind {
+    RawPrompt,
+    McpJsonRpc,
+    ToolStdout,
+}
+
+impl TransparencyKind {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RawPrompt => "LLM Prompt",
+            Self::McpJsonRpc => "MCP JSON-RPC",
+            Self::ToolStdout => "Tool stdout",
+        }
+    }
+}
+
+/// Lightweight header rendered inline on a message before the user expands the raw payload.
+#[derive(Debug, Clone)]
+pub struct TransparencyBlockHeader {
+    pub id: TransparencyBlockId,
+    pub kind: TransparencyKind,
+    pub title: String,
+    pub byte_len: usize,
+}
+
+/// Lazy-loaded raw transparency payload stored in `AppSnapshot::transparency_cache`.
+#[derive(Debug, Clone)]
+pub struct TransparencyPayload {
+    pub id: TransparencyBlockId,
+    pub kind: TransparencyKind,
+    pub body: Arc<str>,
+}
+
+/// Commands dispatched from the `egui` UI thread to the background `tokio` runtime via `try_send`.
+#[derive(Debug, Clone)]
+pub enum UiCommand {
+    // Navigation
+    SelectProject(ProjectId),
+    CreateProject {
+        name: String,
+        description: String,
+    },
+    SelectIteration(IterationId),
+    BranchIteration {
+        from_iteration: IterationId,
+        from_stage: Stage,
+        version_tag: String,
+    },
+    SelectStage(Stage),
+    SelectThread(ThreadId),
+
+    // Active Thread chat
+    SendUserMessage {
+        thread_id: ThreadId,
+        content: String,
+    },
+    CancelActiveGeneration(ThreadId),
+
+    // Stage Gate Bar
+    ApproveAndAdvance {
+        iteration_id: IterationId,
+        stage: Stage,
+    },
+    RequestRevision {
+        iteration_id: IterationId,
+        stage: Stage,
+        rationale: String,
+    },
+
+    // Power-user transparency (lazy load on expand)
+    FetchTransparencyPayload(TransparencyBlockId),
+
+    // Bottom Dock: Parametric Source & Verification
+    SelectSourceArtifact(ArtifactId),
+    RecompileAndVerify {
+        iteration_id: IterationId,
+        artifact_id: Option<ArtifactId>,
+        logical_name: String,
+        file_path: String,
+        domain: Domain,
+        kind: ArtifactKind,
+        updated_source: String,
+    },
+    CancelVerification(IterationId),
+
+    // Viewport interaction
+    SelectViewportArtifact(ArtifactId),
+    ViewportEntitySelected(EntityId),
+}
+
+/// Precomputed Stage Gate Bar state derived off-thread using [`StageFsm::validate_advance`].
+#[derive(Debug, Clone)]
+pub struct StageGateState {
+    pub stage: Stage,
+    pub iteration_status: IterationStatus,
+    pub can_advance: bool,
+    pub next_stage: Option<Stage>,
+    pub blocking_reason: Option<String>,
+    pub active_decision_count: usize,
+    pub unwaived_failures: usize,
+}
+
+impl Default for StageGateState {
+    fn default() -> Self {
+        Self {
+            stage: Stage::Intake,
+            iteration_status: IterationStatus::InProgress,
+            can_advance: false,
+            next_stage: Some(Stage::PriorArt),
+            blocking_reason: Some("No active iteration selected".to_owned()),
+            active_decision_count: 0,
+            unwaived_failures: 0,
+        }
+    }
+}
+
+/// View projection of a single message inside `ActiveThread`, paired with transparency headers.
+#[derive(Debug, Clone)]
+pub struct ThreadMessageView {
+    pub message: Message,
+    pub transparency_blocks: Arc<[TransparencyBlockHeader]>,
+}
+
+/// Active thread snapshot for the Center-Left pane.
+#[derive(Debug, Clone)]
+pub struct ThreadSnapshot {
+    pub thread: Thread,
+    pub messages: Arc<[ThreadMessageView]>,
+    pub is_generating: bool,
+}
+
+/// Parametric source code view for the Bottom Dock editor.
+#[derive(Debug, Clone)]
+pub struct ParametricSourceSnapshot {
+    pub artifact_id: ArtifactId,
+    pub blake3_hash: Blake3Hash,
+    pub logical_name: String,
+    pub file_path: String,
+    pub domain: Domain,
+    pub kind: ArtifactKind,
+    pub content: Arc<str>,
+    pub is_compiling: bool,
+}
+
+/// Health status of a connected local MCP tool server.
+///
+/// TODO(WP3): Populate live status from `harness-mcp` supervisor once WP3 lands.
+#[derive(Debug, Clone)]
+pub struct McpServerHealth {
+    pub name: Arc<str>,
+    pub healthy: bool,
+    pub latency_ms: Option<u32>,
+    pub detail: Arc<str>,
+}
+
+/// System & LLM telemetry rendered in the Bottom Dock Telemetry tab.
+///
+/// TODO(WP1/WP3): Replace placeholder CPU/RAM/MCP probes with `harness-mcp` health feeds and an
+/// aggregated `HarnessStore::iteration_token_usage(iteration_id)` query.
+#[derive(Debug, Clone)]
+pub struct TelemetrySnapshot {
+    pub active_model: Arc<str>,
+    pub iteration_tokens: TokenUsage,
+    pub cpu_usage_pct: f32,
+    pub ram_used_mb: f32,
+    pub mcp_servers: Arc<[McpServerHealth]>,
+}
+
+impl Default for TelemetrySnapshot {
+    fn default() -> Self {
+        Self {
+            active_model: Arc::from("unconfigured (WP3)"),
+            iteration_tokens: TokenUsage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                cost_usd: Some(0.0),
+            },
+            cpu_usage_pct: 0.0,
+            ram_used_mb: 0.0,
+            mcp_servers: Arc::from([]),
+        }
+    }
+}
+
+/// Immutable, structurally shared UI state snapshot published via `watch::Sender<Arc<AppSnapshot>>`.
+#[derive(Debug, Clone)]
+pub struct AppSnapshot {
+    pub revision: u64,
+    pub status_banner: Option<Arc<str>>,
+
+    // Left Rail
+    pub projects: Arc<[Project]>,
+    pub active_project_id: Option<ProjectId>,
+    pub iterations: Arc<[Iteration]>,
+    pub active_iteration_id: Option<IterationId>,
+    pub selected_stage: Stage,
+    pub threads: Arc<[Thread]>,
+    pub active_thread_id: Option<ThreadId>,
+    pub active_decisions: Arc<[Decision]>,
+
+    // Center-Left
+    pub active_thread: Option<Arc<ThreadSnapshot>>,
+    pub transparency_cache: Arc<HashMap<TransparencyBlockId, Arc<TransparencyPayload>>>,
+    pub stage_gate: StageGateState,
+
+    // Center-Right (WP4 input)
+    pub artifacts: Arc<[Artifact]>,
+    pub verifications: Arc<[Verification]>,
+    pub active_viewport_artifact: Option<Arc<ViewportArtifact>>,
+
+    // Bottom Dock
+    pub active_source: Option<Arc<ParametricSourceSnapshot>>,
+    pub telemetry: TelemetrySnapshot,
+}
+
+impl Default for AppSnapshot {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            status_banner: None,
+            projects: Arc::from([]),
+            active_project_id: None,
+            iterations: Arc::from([]),
+            active_iteration_id: None,
+            selected_stage: Stage::Intake,
+            threads: Arc::from([]),
+            active_thread_id: None,
+            active_decisions: Arc::from([]),
+            active_thread: None,
+            transparency_cache: Arc::new(HashMap::new()),
+            stage_gate: StageGateState::default(),
+            artifacts: Arc::from([]),
+            verifications: Arc::from([]),
+            active_viewport_artifact: None,
+            active_source: None,
+            telemetry: TelemetrySnapshot::default(),
+        }
+    }
+}
+
+/// Incremental token or tool-stdout chunk streamed lock-free from the background runtime.
+#[derive(Debug, Clone)]
+pub struct TokenDelta {
+    pub thread_id: ThreadId,
+    pub message_id: MessageId,
+    pub chunk: String,
+    pub is_final: bool,
+}
+
+/// Severity level for verification/solver log entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "DEBUG",
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
+}
+
+/// Single structured verification/solver log line with a monotonic sequence number.
+#[derive(Debug, Clone)]
+pub struct LogEntry {
+    pub seq: u64,
+    pub timestamp: DateTime<Utc>,
+    pub level: LogLevel,
+    pub source: Arc<str>,
+    pub message: String,
+}
+
+/// Bounded FIFO ring buffer for high-frequency verification/solver logs.
+///
+/// The UI thread **only** accesses this via [`Self::try_copy_since`], which uses `try_lock()`
+/// so a busy solver can never stall a render frame.
+pub struct LogRingBuffer {
+    capacity: usize,
+    next_seq: AtomicU64,
+    entries: Mutex<VecDeque<LogEntry>>,
+}
+
+impl LogRingBuffer {
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            next_seq: AtomicU64::new(1),
+            entries: Mutex::new(VecDeque::with_capacity(capacity.min(1024))),
+        }
+    }
+
+    /// Appends a log line from the background runtime, evicting the oldest entry if full.
+    pub fn push(&self, level: LogLevel, source: impl Into<Arc<str>>, message: impl Into<String>) {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let entry = LogEntry {
+            seq,
+            timestamp: Utc::now(),
+            level,
+            source: source.into(),
+            message: message.into(),
+        };
+        let mut guard = self.entries.lock();
+        if guard.len() >= self.capacity {
+            guard.pop_front();
+        }
+        guard.push_back(entry);
+    }
+
+    /// Non-blocking UI-thread read: copies up to `max_items` entries with `seq > after_seq`.
+    ///
+    /// Returns `None` if the lock is currently contended so the UI thread simply retries next frame.
+    #[must_use]
+    pub fn try_copy_since(&self, after_seq: u64, max_items: usize) -> Option<Vec<LogEntry>> {
+        let guard = self.entries.try_lock()?;
+        if match guard.back() {
+            Some(last) => last.seq <= after_seq,
+            None => true,
+        } {
+            return Some(Vec::new());
+        }
+        let mut out = Vec::with_capacity(max_items.min(guard.len()));
+        for entry in guard.iter() {
+            if entry.seq > after_seq {
+                out.push(entry.clone());
+                if out.len() >= max_items {
+                    break;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Clears all buffered log entries.
+    pub fn clear(&self) {
+        if let Some(mut guard) = self.entries.try_lock() {
+            guard.clear();
+        }
+    }
+}
+
+/// High-frequency streaming buffers shared between the background runtime and the UI thread.
+pub struct StreamBuffers {
+    pub token_deltas: ArrayQueue<TokenDelta>,
+    pub verification_logs: LogRingBuffer,
+}
+
+impl Default for StreamBuffers {
+    fn default() -> Self {
+        Self {
+            token_deltas: ArrayQueue::new(TOKEN_DELTA_CAPACITY),
+            verification_logs: LogRingBuffer::new(LOG_RING_CAPACITY),
+        }
+    }
+}
+
+/// UI-side handle to the dedicated background `tokio` runtime thread.
+pub struct RuntimeBridge {
+    cmd_tx: Option<mpsc::Sender<UiCommand>>,
+    snapshot_rx: watch::Receiver<Arc<AppSnapshot>>,
+    streams: Arc<StreamBuffers>,
+    _runtime_thread: Option<JoinHandle<()>>,
+}
+
+impl RuntimeBridge {
+    /// Spawns a dedicated OS thread hosting a `tokio` runtime and opens `HarnessStore` off-thread.
+    #[must_use]
+    pub fn spawn(store_config: StoreConfig, egui_ctx: egui::Context) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<UiCommand>(UI_COMMAND_CAPACITY);
+        let initial_snapshot = Arc::new(AppSnapshot::default());
+        let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
+        let streams = Arc::new(StreamBuffers::default());
+        let streams_bg = Arc::clone(&streams);
+
+        let thread_handle = std::thread::Builder::new()
+            .name("harness-tokio-rt".to_owned())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .thread_name("harness-worker")
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        streams_bg.verification_logs.push(
+                            LogLevel::Error,
+                            "runtime",
+                            format!("failed to build tokio runtime: {err}"),
+                        );
+                        egui_ctx.request_repaint();
+                        return;
+                    }
+                };
+
+                rt.block_on(async move {
+                    run_backend_loop(store_config, cmd_rx, snapshot_tx, streams_bg, egui_ctx).await;
+                });
+            })
+            .ok();
+
+        Self {
+            cmd_tx: Some(cmd_tx),
+            snapshot_rx,
+            streams,
+            _runtime_thread: thread_handle,
+        }
+    }
+
+    /// Sends a [`UiCommand`] to the background runtime without ever blocking the UI thread.
+    pub fn send(&self, cmd: UiCommand) -> bool {
+        let Some(tx) = &self.cmd_tx else {
+            return false;
+        };
+        match tx.try_send(cmd) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.streams.verification_logs.push(
+                    LogLevel::Warn,
+                    "bridge",
+                    "UI command queue full; command dropped to preserve frame rate",
+                );
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Checks whether a newer [`AppSnapshot`] is available and returns an O(1) `Arc` clone if so.
+    #[must_use]
+    pub fn poll_snapshot(&mut self) -> Option<Arc<AppSnapshot>> {
+        if self.snapshot_rx.has_changed().unwrap_or(false) {
+            Some(self.snapshot_rx.borrow_and_update().clone())
+        } else {
+            None
+        }
+    }
+
+    /// Returns the latest available [`AppSnapshot`] without blocking.
+    #[must_use]
+    pub fn current_snapshot(&self) -> Arc<AppSnapshot> {
+        self.snapshot_rx.borrow().clone()
+    }
+
+    /// Shared handle to the streaming token queue and bounded verification log ring buffer.
+    #[must_use]
+    pub fn streams(&self) -> &Arc<StreamBuffers> {
+        &self.streams
+    }
+}
+
+impl Drop for RuntimeBridge {
+    fn drop(&mut self) {
+        // Closing the command channel signals `run_backend_loop` to terminate cleanly.
+        self.cmd_tx.take();
+    }
+}
+
+/// Internal mutable state owned exclusively by the background `tokio` runtime task.
+struct BackendState {
+    store: HarnessStore,
+    revision: u64,
+    viewport_revision: u64,
+    active_project_id: Option<ProjectId>,
+    active_iteration_id: Option<IterationId>,
+    selected_stage: Stage,
+    active_thread_id: Option<ThreadId>,
+    active_source_artifact_id: Option<ArtifactId>,
+    active_viewport_artifact_id: Option<ArtifactId>,
+    cached_source: Option<(ArtifactId, Blake3Hash, Arc<ParametricSourceSnapshot>)>,
+    cached_viewport: Option<(ArtifactId, Blake3Hash, Arc<ViewportArtifact>)>,
+    transparency_cache: HashMap<TransparencyBlockId, Arc<TransparencyPayload>>,
+    status_banner: Option<Arc<str>>,
+}
+
+async fn run_backend_loop(
+    config: StoreConfig,
+    mut cmd_rx: mpsc::Receiver<UiCommand>,
+    snapshot_tx: watch::Sender<Arc<AppSnapshot>>,
+    streams: Arc<StreamBuffers>,
+    egui_ctx: egui::Context,
+) {
+    streams.verification_logs.push(
+        LogLevel::Info,
+        "runtime",
+        "Initializing HarnessStore on background Tokio runtime...",
+    );
+    egui_ctx.request_repaint();
+
+    let store_result = match config {
+        StoreConfig::Persistent { db_path, cas_root } => {
+            HarnessStore::open(db_path, cas_root).await
+        }
+        StoreConfig::InMemory { cas_root } => HarnessStore::open_in_memory(cas_root).await,
+    };
+
+    let store = match store_result {
+        Ok(store) => store,
+        Err(err) => {
+            streams.verification_logs.push(
+                LogLevel::Error,
+                "store",
+                format!("Failed to open HarnessStore: {err}"),
+            );
+            let snap = AppSnapshot {
+                revision: 1,
+                status_banner: Some(Arc::from(format!("Store error: {err}"))),
+                ..AppSnapshot::default()
+            };
+            let _ = snapshot_tx.send(Arc::new(snap));
+            egui_ctx.request_repaint();
+            return;
+        }
+    };
+
+    let mut state = BackendState {
+        store,
+        revision: 0,
+        viewport_revision: 0,
+        active_project_id: None,
+        active_iteration_id: None,
+        selected_stage: Stage::Intake,
+        active_thread_id: None,
+        active_source_artifact_id: None,
+        active_viewport_artifact_id: None,
+        cached_source: None,
+        cached_viewport: None,
+        transparency_cache: HashMap::new(),
+        status_banner: None,
+    };
+
+    if let Err(err) = bootstrap_initial_workspace(&mut state, &streams).await {
+        streams.verification_logs.push(
+            LogLevel::Error,
+            "bootstrap",
+            format!("Failed to bootstrap workspace: {err}"),
+        );
+    }
+
+    publish_snapshot(&mut state, &snapshot_tx, &streams, &egui_ctx).await;
+
+    while let Some(first_cmd) = cmd_rx.recv().await {
+        let mut dirty = handle_command(&mut state, first_cmd, &streams, &egui_ctx).await;
+        // Coalesce burst commands before rebuilding and publishing AppSnapshot.
+        while let Ok(next_cmd) = cmd_rx.try_recv() {
+            if handle_command(&mut state, next_cmd, &streams, &egui_ctx).await {
+                dirty = true;
+            }
+        }
+        if dirty {
+            publish_snapshot(&mut state, &snapshot_tx, &streams, &egui_ctx).await;
+        }
+    }
+
+    state.store.close().await;
+}
+
+/// Ensures at least one project, root iteration, and Stage 0 thread exist so the workbench opens
+/// directly into a usable state.
+async fn bootstrap_initial_workspace(
+    state: &mut BackendState,
+    streams: &StreamBuffers,
+) -> harness_store::StoreResult<()> {
+    let projects = state.store.list_projects().await?;
+    let (project, iteration_id) = if let Some(existing) = projects.into_iter().next() {
+        let iter_id = existing.active_iteration_id;
+        (existing, iter_id)
+    } else {
+        let (proj, iter) = state
+            .store
+            .create_project_with_root_iteration(
+                "Default Engineering Project",
+                "Local human-gated engineering harness workspace",
+                "v1.0",
+            )
+            .await?;
+
+        let thread = state
+            .store
+            .create_thread(iter.id, Stage::Intake, Domain::System, "Stage 0 Intake")
+            .await?;
+
+        let _ = state
+            .store
+            .append_message(NewMessage {
+                thread_id: thread.id,
+                role: MessageRole::System,
+                content: "Welcome to the Engineering Harness. Define requirements in Stage 0, commit a gate decision, and advance sequentially through Stages 0–6."
+                    .to_owned(),
+                model_id: None,
+                token_usage: None,
+                tool_calls_json: Some(json!([
+                    {
+                        "kind": "raw_prompt",
+                        "title": "System Harness Bootstrap Prompt",
+                        "body": "You are operating inside a 7-stage human-gated engineering harness. All artifacts are immutable in BLAKE3 CAS."
+                    }
+                ])),
+            })
+            .await?;
+
+        let _ = state
+            .store
+            .store_artifact_bytes(NewArtifactBytes {
+                iteration_id: iter.id,
+                stage: Stage::Intake,
+                domain: Domain::Mechanical,
+                kind: ArtifactKind::CadScript,
+                logical_name: "enclosure_param.py".to_owned(),
+                file_path: "mechanical/enclosure_param.py".to_owned(),
+                bytes: b"# Parametric CAD source (CadQuery / build123d)\nWALL_MM = 2.4\nWIDTH_MM = 120.0\nHEIGHT_MM = 45.0\n".to_vec(),
+                mime_type: Some("text/x-python".to_owned()),
+                metadata_json: json!({"language": "python"}),
+            })
+            .await?;
+
+        streams.verification_logs.push(
+            LogLevel::Info,
+            "bootstrap",
+            "Created initial project `Default Engineering Project` (v1.0)",
+        );
+        (proj, Some(iter.id))
+    };
+
+    state.active_project_id = Some(project.id);
+    if let Some(iter_id) = iteration_id {
+        select_iteration_internal(state, iter_id).await?;
+    } else if let Some(first_iter) = state
+        .store
+        .list_iterations_for_project(project.id)
+        .await?
+        .into_iter()
+        .next()
+    {
+        select_iteration_internal(state, first_iter.id).await?;
+    }
+
+    Ok(())
+}
+
+async fn select_iteration_internal(
+    state: &mut BackendState,
+    iteration_id: IterationId,
+) -> harness_store::StoreResult<()> {
+    let iter = state.store.get_iteration(iteration_id).await?;
+    state.active_iteration_id = Some(iter.id);
+    state.selected_stage = iter.current_stage;
+    state.transparency_cache.clear();
+
+    let threads = state
+        .store
+        .list_threads_for_iteration(iter.id, Some(iter.current_stage))
+        .await?;
+    state.active_thread_id = threads.first().map(|t| t.id);
+
+    let artifacts = state
+        .store
+        .list_artifacts_for_iteration(iter.id, None)
+        .await?;
+    state.active_source_artifact_id = artifacts
+        .iter()
+        .rev()
+        .find(|a| is_editable_source_kind(&a.kind))
+        .map(|a| a.id);
+    state.active_viewport_artifact_id = artifacts
+        .iter()
+        .rev()
+        .find(|a| crate::viewport::ViewportKind::from_artifact_kind(&a.kind).is_some())
+        .map(|a| a.id);
+
+    Ok(())
+}
+
+/// Handles a single [`UiCommand`], returning `true` if `AppSnapshot` should be republished.
+async fn handle_command(
+    state: &mut BackendState,
+    cmd: UiCommand,
+    streams: &StreamBuffers,
+    egui_ctx: &egui::Context,
+) -> bool {
+    let had_banner = state.status_banner.take().is_some();
+
+    match cmd {
+        UiCommand::SelectProject(project_id) => {
+            match state.store.get_project(project_id).await {
+                Ok(proj) => {
+                    state.active_project_id = Some(proj.id);
+                    state.transparency_cache.clear();
+                    if let Some(iter_id) = proj.active_iteration_id {
+                        let _ = select_iteration_internal(state, iter_id).await;
+                    } else if let Ok(iters) = state.store.list_iterations_for_project(proj.id).await
+                    {
+                        if let Some(first) = iters.first() {
+                            let _ = select_iteration_internal(state, first.id).await;
+                        } else {
+                            state.active_iteration_id = None;
+                            state.active_thread_id = None;
+                            state.active_source_artifact_id = None;
+                            state.active_viewport_artifact_id = None;
+                        }
+                    }
+                }
+                Err(err) => {
+                    state.status_banner = Some(Arc::from(format!("SelectProject failed: {err}")));
+                }
+            }
+            true
+        }
+        UiCommand::CreateProject { name, description } => {
+            match state
+                .store
+                .create_project_with_root_iteration(name, description, "v1.0")
+                .await
+            {
+                Ok((proj, iter)) => {
+                    let _ = state
+                        .store
+                        .create_thread(iter.id, Stage::Intake, Domain::System, "Stage 0 Intake")
+                        .await;
+                    state.active_project_id = Some(proj.id);
+                    let _ = select_iteration_internal(state, iter.id).await;
+                }
+                Err(err) => {
+                    state.status_banner = Some(Arc::from(format!("CreateProject failed: {err}")));
+                }
+            }
+            true
+        }
+        UiCommand::SelectIteration(iteration_id) => {
+            if let Err(err) = select_iteration_internal(state, iteration_id).await {
+                state.status_banner = Some(Arc::from(format!("SelectIteration failed: {err}")));
+            }
+            true
+        }
+        UiCommand::BranchIteration {
+            from_iteration,
+            from_stage,
+            version_tag,
+        } => {
+            match state
+                .store
+                .branch_iteration(from_iteration, from_stage, version_tag)
+                .await
+            {
+                Ok(child) => {
+                    let _ = state
+                        .store
+                        .create_thread(
+                            child.id,
+                            from_stage,
+                            Domain::System,
+                            format!("{} — {}", child.version_tag, from_stage.title()),
+                        )
+                        .await;
+                    let _ = select_iteration_internal(state, child.id).await;
+                    streams.verification_logs.push(
+                        LogLevel::Info,
+                        "fsm",
+                        format!(
+                            "Branched iteration `{}` at {}",
+                            child.version_tag,
+                            from_stage.title()
+                        ),
+                    );
+                }
+                Err(err) => {
+                    state.status_banner = Some(Arc::from(format!("Branch failed: {err}")));
+                    streams
+                        .verification_logs
+                        .push(LogLevel::Error, "fsm", format!("Branch failed: {err}"));
+                }
+            }
+            true
+        }
+        UiCommand::SelectStage(stage) => {
+            state.selected_stage = stage;
+            if let Some(iter_id) = state.active_iteration_id {
+                if let Ok(threads) = state
+                    .store
+                    .list_threads_for_iteration(iter_id, Some(stage))
+                    .await
+                {
+                    if let Some(first) = threads.first() {
+                        state.active_thread_id = Some(first.id);
+                    } else if let Ok(created) = state
+                        .store
+                        .create_thread(iter_id, stage, Domain::System, stage.title())
+                        .await
+                    {
+                        state.active_thread_id = Some(created.id);
+                    }
+                }
+            }
+            true
+        }
+        UiCommand::SelectThread(thread_id) => {
+            if let Ok(thread) = state.store.get_thread(thread_id).await {
+                state.selected_stage = thread.stage;
+                state.active_thread_id = Some(thread.id);
+                return true;
+            }
+            had_banner
+        }
+        UiCommand::SendUserMessage { thread_id, content } => {
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                return had_banner;
+            }
+            match state
+                .store
+                .append_message(NewMessage {
+                    thread_id,
+                    role: MessageRole::User,
+                    content: trimmed.to_owned(),
+                    model_id: None,
+                    token_usage: None,
+                    tool_calls_json: None,
+                })
+                .await
+            {
+                Ok(_) => {
+                    // TODO(WP3): Route user prompt to `harness-llm` streaming orchestrator and
+                    // push real token chunks into `streams.token_deltas`.
+                    let stub_msg_id = MessageId::new();
+                    let _ = streams.token_deltas.push(TokenDelta {
+                        thread_id,
+                        message_id: stub_msg_id,
+                        chunk: "Queued for WP3 LLM orchestrator (stub response persisted)."
+                            .to_owned(),
+                        is_final: true,
+                    });
+                    egui_ctx.request_repaint();
+                }
+                Err(err) => {
+                    state.status_banner = Some(Arc::from(format!("Send message failed: {err}")));
+                }
+            }
+            true
+        }
+        UiCommand::CancelActiveGeneration(thread_id) => {
+            // TODO(WP3): Signal active `harness-llm` cancellation token for `thread_id`.
+            streams.verification_logs.push(
+                LogLevel::Info,
+                "llm",
+                format!("Cancel requested for thread {thread_id}"),
+            );
+            egui_ctx.request_repaint();
+            had_banner
+        }
+        UiCommand::ApproveAndAdvance {
+            iteration_id,
+            stage,
+        } => {
+            // Ensure an explicit gate approval decision exists for this stage if the user clicks
+            // Approve & Advance directly, then validate and advance atomically via HarnessStore.
+            let _ = state
+                .store
+                .commit_decision(NewDecision {
+                    iteration_id,
+                    stage,
+                    domain: Domain::System,
+                    title: format!("Gate approval: {}", stage.title()),
+                    rationale: "Approved via Stage Gate Bar".to_owned(),
+                    constraint_json: json!({ "gate_approved": true }),
+                    supersedes_decision_id: None,
+                })
+                .await;
+
+            let required_domains: &[Domain] = if stage == Stage::DomainEngineering {
+                &Domain::SPECIALIST_DOMAINS
+            } else {
+                &[]
+            };
+
+            match state
+                .store
+                .advance_iteration_stage(iteration_id, required_domains)
+                .await
+            {
+                Ok((updated_iter, outcome)) => {
+                    state.selected_stage = updated_iter.current_stage;
+                    streams.verification_logs.push(
+                        LogLevel::Info,
+                        "fsm",
+                        format!("Stage gate passed: {outcome:?}"),
+                    );
+                    if let TransitionOutcome::AdvanceTo(next_stage) = outcome {
+                        if let Ok(existing) = state
+                            .store
+                            .list_threads_for_iteration(iteration_id, Some(next_stage))
+                            .await
+                        {
+                            if let Some(first) = existing.first() {
+                                state.active_thread_id = Some(first.id);
+                            } else if let Ok(new_thread) = state
+                                .store
+                                .create_thread(
+                                    iteration_id,
+                                    next_stage,
+                                    Domain::System,
+                                    next_stage.title(),
+                                )
+                                .await
+                            {
+                                state.active_thread_id = Some(new_thread.id);
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    state.status_banner = Some(Arc::from(format!("Gate blocked: {err}")));
+                    streams.verification_logs.push(
+                        LogLevel::Warn,
+                        "fsm",
+                        format!("Stage gate rejected: {err}"),
+                    );
+                }
+            }
+            true
+        }
+        UiCommand::RequestRevision {
+            iteration_id,
+            stage,
+            rationale,
+        } => {
+            if let Some(thread_id) = state.active_thread_id {
+                let _ = state
+                    .store
+                    .append_message(NewMessage {
+                        thread_id,
+                        role: MessageRole::User,
+                        content: format!(
+                            "**Revision Requested ({}):** {}",
+                            stage.title(),
+                            if rationale.trim().is_empty() {
+                                "Please revise current stage outputs."
+                            } else {
+                                rationale.trim()
+                            }
+                        ),
+                        model_id: None,
+                        token_usage: None,
+                        tool_calls_json: None,
+                    })
+                    .await;
+            }
+            streams.verification_logs.push(
+                LogLevel::Info,
+                "fsm",
+                format!("Revision requested on iteration {iteration_id} at {}", stage.title()),
+            );
+            true
+        }
+        UiCommand::FetchTransparencyPayload(block_id) => {
+            if state.transparency_cache.contains_key(&block_id) {
+                return had_banner;
+            }
+            if let Some(thread_id) = state.active_thread_id {
+                if let Ok(messages) = state.store.list_messages_for_thread(thread_id).await {
+                    if let Some(msg) = messages.iter().find(|m| m.id == block_id.message_id) {
+                        if let Some(payload) = extract_transparency_payload(msg, block_id.index) {
+                            state.transparency_cache.insert(block_id, Arc::new(payload));
+                            return true;
+                        }
+                    }
+                }
+            }
+            had_banner
+        }
+        UiCommand::SelectSourceArtifact(artifact_id) => {
+            if state.active_source_artifact_id == Some(artifact_id) {
+                return had_banner;
+            }
+            state.active_source_artifact_id = Some(artifact_id);
+            true
+        }
+        UiCommand::RecompileAndVerify {
+            iteration_id,
+            artifact_id: _,
+            logical_name,
+            file_path,
+            domain,
+            kind,
+            updated_source,
+        } => {
+            match state
+                .store
+                .store_artifact_bytes(NewArtifactBytes {
+                    iteration_id,
+                    stage: state.selected_stage,
+                    domain,
+                    kind,
+                    logical_name: logical_name.clone(),
+                    file_path,
+                    bytes: updated_source.into_bytes(),
+                    mime_type: Some("text/plain".to_owned()),
+                    metadata_json: json!({ "origin": "parametric_editor" }),
+                })
+                .await
+            {
+                Ok(new_art) => {
+                    state.active_source_artifact_id = Some(new_art.id);
+                    streams.verification_logs.push(
+                        LogLevel::Info,
+                        "verify",
+                        format!(
+                            "Stored `{logical_name}` in CAS ({}...). TODO(WP3): trigger harness-verify solver pipeline.",
+                            &new_art.blake3_hash.as_str()[..12]
+                        ),
+                    );
+                }
+                Err(err) => {
+                    state.status_banner = Some(Arc::from(format!("Recompile failed: {err}")));
+                    streams.verification_logs.push(
+                        LogLevel::Error,
+                        "verify",
+                        format!("Failed to store parametric source: {err}"),
+                    );
+                }
+            }
+            true
+        }
+        UiCommand::CancelVerification(iteration_id) => {
+            // TODO(WP3): Cancel running `harness-verify` subprocess for `iteration_id`.
+            streams.verification_logs.push(
+                LogLevel::Warn,
+                "verify",
+                format!("Verification cancel requested for iteration {iteration_id}"),
+            );
+            egui_ctx.request_repaint();
+            had_banner
+        }
+        UiCommand::SelectViewportArtifact(artifact_id) => {
+            if state.active_viewport_artifact_id == Some(artifact_id) {
+                return had_banner;
+            }
+            state.active_viewport_artifact_id = Some(artifact_id);
+            true
+        }
+        UiCommand::ViewportEntitySelected(entity) => {
+            streams.verification_logs.push(
+                LogLevel::Debug,
+                "viewport",
+                format!("Selected viewport entity `{}`", entity.0),
+            );
+            egui_ctx.request_repaint();
+            had_banner
+        }
+    }
+}
+
+async fn publish_snapshot(
+    state: &mut BackendState,
+    snapshot_tx: &watch::Sender<Arc<AppSnapshot>>,
+    streams: &StreamBuffers,
+    egui_ctx: &egui::Context,
+) {
+    state.revision = state.revision.saturating_add(1);
+
+    let projects = state.store.list_projects().await.unwrap_or_default();
+
+    let iterations = match state.active_project_id {
+        Some(pid) => state
+            .store
+            .list_iterations_for_project(pid)
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    let active_iteration = state
+        .active_iteration_id
+        .and_then(|id| iterations.iter().find(|it| it.id == id).cloned());
+
+    let (threads, active_decisions, artifacts, verifications, stage_gate) =
+        if let Some(iter) = &active_iteration {
+            let threads = state
+                .store
+                .list_threads_for_iteration(iter.id, None)
+                .await
+                .unwrap_or_default();
+            let active_decisions = state
+                .store
+                .active_decisions_for_iteration(iter.id)
+                .await
+                .unwrap_or_default();
+            let artifacts = state
+                .store
+                .list_artifacts_for_iteration(iter.id, None)
+                .await
+                .unwrap_or_default();
+            let verifications = state
+                .store
+                .list_verifications_for_iteration(iter.id, None)
+                .await
+                .unwrap_or_default();
+
+            let gate = compute_stage_gate(iter, &active_decisions, &artifacts, &verifications);
+            (threads, active_decisions, artifacts, verifications, gate)
+        } else {
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                StageGateState::default(),
+            )
+        };
+
+    let active_thread = if let Some(tid) = state.active_thread_id {
+        if let Some(thread) = threads.iter().find(|t| t.id == tid).cloned() {
+            let messages = state
+                .store
+                .list_messages_for_thread(tid)
+                .await
+                .unwrap_or_default();
+            let views: Vec<ThreadMessageView> = messages
+                .into_iter()
+                .map(|message| {
+                    let headers = extract_transparency_headers(&message);
+                    ThreadMessageView {
+                        message,
+                        transparency_blocks: Arc::from(headers),
+                    }
+                })
+                .collect();
+            Some(Arc::new(ThreadSnapshot {
+                thread,
+                messages: Arc::from(views),
+                is_generating: false,
+            }))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Load active parametric source text off-thread from BLAKE3 CAS (cached by artifact_id + hash).
+    let active_source = if let Some(src_id) = state.active_source_artifact_id {
+        if let Some(art) = artifacts.iter().find(|a| a.id == src_id) {
+            if let Some((cached_id, cached_hash, cached_arc)) = &state.cached_source {
+                if *cached_id == art.id && *cached_hash == art.blake3_hash {
+                    Some(Arc::clone(cached_arc))
+                } else {
+                    load_and_cache_source(state, art, streams).await
+                }
+            } else {
+                load_and_cache_source(state, art, streams).await
+            }
+        } else {
+            state.cached_source = None;
+            None
+        }
+    } else {
+        state.cached_source = None;
+        None
+    };
+
+    // Load active viewport artifact payload off-thread from BLAKE3 CAS (cached by artifact_id + hash
+    // so unrelated AppSnapshot updates never bump ViewportArtifact::revision or trigger GPU re-uploads).
+    let active_viewport_artifact = if let Some(vp_id) = state.active_viewport_artifact_id {
+        if let Some(art) = artifacts.iter().find(|a| a.id == vp_id) {
+            if let Some((cached_id, cached_hash, cached_arc)) = &state.cached_viewport {
+                if *cached_id == art.id && *cached_hash == art.blake3_hash {
+                    Some(Arc::clone(cached_arc))
+                } else {
+                    load_and_cache_viewport(state, art).await
+                }
+            } else {
+                load_and_cache_viewport(state, art).await
+            }
+        } else {
+            state.cached_viewport = None;
+            None
+        }
+    } else {
+        state.cached_viewport = None;
+        None
+    };
+
+    // Aggregate token usage from currently loaded thread messages.
+    // TODO(WP1): Add `HarnessStore::iteration_token_usage(iteration_id)` for full-iteration totals.
+    let mut telemetry = TelemetrySnapshot::default();
+    if let Some(thread_snap) = &active_thread {
+        for mv in thread_snap.messages.iter() {
+            if let Some(model) = &mv.message.model_id {
+                telemetry.active_model = Arc::from(model.as_str());
+            }
+            if let Some(usage) = &mv.message.token_usage {
+                telemetry.iteration_tokens.prompt_tokens = telemetry
+                    .iteration_tokens
+                    .prompt_tokens
+                    .saturating_add(usage.prompt_tokens);
+                telemetry.iteration_tokens.completion_tokens = telemetry
+                    .iteration_tokens
+                    .completion_tokens
+                    .saturating_add(usage.completion_tokens);
+                telemetry.iteration_tokens.total_tokens = telemetry
+                    .iteration_tokens
+                    .total_tokens
+                    .saturating_add(usage.total_tokens);
+                if let Some(cost) = usage.cost_usd {
+                    let prev = telemetry.iteration_tokens.cost_usd.unwrap_or(0.0);
+                    telemetry.iteration_tokens.cost_usd = Some(prev + cost);
+                }
+            }
+        }
+    }
+
+    let snapshot = Arc::new(AppSnapshot {
+        revision: state.revision,
+        status_banner: state.status_banner.clone(),
+        projects: Arc::from(projects),
+        active_project_id: state.active_project_id,
+        iterations: Arc::from(iterations),
+        active_iteration_id: state.active_iteration_id,
+        selected_stage: state.selected_stage,
+        threads: Arc::from(threads),
+        active_thread_id: state.active_thread_id,
+        active_decisions: Arc::from(active_decisions),
+        active_thread,
+        transparency_cache: Arc::new(state.transparency_cache.clone()),
+        stage_gate,
+        artifacts: Arc::from(artifacts),
+        verifications: Arc::from(verifications),
+        active_viewport_artifact,
+        active_source,
+        telemetry,
+    });
+
+    let _ = snapshot_tx.send(snapshot);
+    egui_ctx.request_repaint();
+}
+
+fn compute_stage_gate(
+    iter: &Iteration,
+    active_decisions: &[Decision],
+    artifacts: &[Artifact],
+    verifications: &[Verification],
+) -> StageGateState {
+    let stage = iter.current_stage;
+    let stage_decisions: Vec<Decision> = active_decisions
+        .iter()
+        .filter(|d| d.stage == stage)
+        .cloned()
+        .collect();
+    let stage_artifacts: Vec<Artifact> = artifacts
+        .iter()
+        .filter(|a| a.stage == stage)
+        .cloned()
+        .collect();
+
+    let ctx = StageGateContext {
+        stage_decisions: active_decisions.to_vec(),
+        required_domains: if stage == Stage::DomainEngineering {
+            Domain::SPECIALIST_DOMAINS.to_vec()
+        } else {
+            Vec::new()
+        },
+        stage_artifacts,
+        stage_verifications: verifications.to_vec(),
+    };
+
+    let validation = StageFsm::validate_advance(iter, None, &ctx);
+    let (can_advance, blocking_reason) = match validation {
+        Ok(TransitionOutcome::AdvanceTo(_) | TransitionOutcome::CompleteIteration) => (true, None),
+        Ok(_) => (false, None),
+        Err(err) => (false, Some(err.to_string())),
+    };
+
+    let unwaived_failures = verifications.iter().filter(|v| !v.passed).count();
+
+    StageGateState {
+        stage,
+        iteration_status: iter.status,
+        can_advance,
+        next_stage: stage.next(),
+        blocking_reason,
+        active_decision_count: stage_decisions.len(),
+        unwaived_failures,
+    }
+}
+
+fn is_editable_source_kind(kind: &ArtifactKind) -> bool {
+    matches!(
+        kind,
+        ArtifactKind::CadScript
+            | ArtifactKind::SolverSpec
+            | ArtifactKind::TypstSource
+            | ArtifactKind::SwSpec
+            | ArtifactKind::IcdJson
+    )
+}
+
+async fn load_and_cache_source(
+    state: &mut BackendState,
+    art: &Artifact,
+    streams: &StreamBuffers,
+) -> Option<Arc<ParametricSourceSnapshot>> {
+    match state.store.read_cas_bytes(&art.blake3_hash).await {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let snap = Arc::new(ParametricSourceSnapshot {
+                artifact_id: art.id,
+                blake3_hash: art.blake3_hash.clone(),
+                logical_name: art.logical_name.clone(),
+                file_path: art.file_path.clone(),
+                domain: art.domain,
+                kind: art.kind.clone(),
+                content: Arc::from(text),
+                is_compiling: false,
+            });
+            state.cached_source = Some((art.id, art.blake3_hash.clone(), Arc::clone(&snap)));
+            Some(snap)
+        }
+        Err(err) => {
+            streams.verification_logs.push(
+                LogLevel::Warn,
+                "cas",
+                format!("Could not read source artifact `{}`: {err}", art.logical_name),
+            );
+            state.cached_source = None;
+            None
+        }
+    }
+}
+
+async fn load_and_cache_viewport(
+    state: &mut BackendState,
+    art: &Artifact,
+) -> Option<Arc<ViewportArtifact>> {
+    let payload = match state.store.read_cas_bytes(&art.blake3_hash).await {
+        Ok(bytes) => ViewportPayload::Bytes(Arc::from(bytes)),
+        Err(_) => ViewportPayload::CasReference {
+            hash: art.blake3_hash.clone(),
+            size_bytes: art.size_bytes,
+        },
+    };
+    state.viewport_revision = state.viewport_revision.saturating_add(1);
+    let vp = ViewportArtifact::from_artifact(art, state.viewport_revision, payload).map(Arc::new);
+    if let Some(arc) = &vp {
+        state.cached_viewport = Some((art.id, art.blake3_hash.clone(), Arc::clone(arc)));
+    } else {
+        state.cached_viewport = None;
+    }
+    vp
+}
+
+fn extract_transparency_headers(message: &Message) -> Vec<TransparencyBlockHeader> {
+    let Some(raw) = &message.tool_calls_json else {
+        return Vec::new();
+    };
+    let items: Vec<&serde_json::Value> = match raw {
+        serde_json::Value::Array(arr) => arr.iter().collect(),
+        other => vec![other],
+    };
+
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let kind = match item.get("kind").and_then(|v| v.as_str()) {
+                Some("raw_prompt") => TransparencyKind::RawPrompt,
+                Some("tool_stdout") => TransparencyKind::ToolStdout,
+                _ => TransparencyKind::McpJsonRpc,
+            };
+            let title = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| kind.label())
+                .to_owned();
+            let byte_len = item
+                .get("body")
+                .and_then(|v| v.as_str())
+                .map_or_else(|| item.to_string().len(), str::len);
+            TransparencyBlockHeader {
+                id: TransparencyBlockId {
+                    message_id: message.id,
+                    index,
+                },
+                kind,
+                title,
+                byte_len,
+            }
+        })
+        .collect()
+}
+
+fn extract_transparency_payload(message: &Message, index: usize) -> Option<TransparencyPayload> {
+    let raw = message.tool_calls_json.as_ref()?;
+    let item = match raw {
+        serde_json::Value::Array(arr) => arr.get(index)?,
+        other if index == 0 => other,
+        _ => return None,
+    };
+
+    let kind = match item.get("kind").and_then(|v| v.as_str()) {
+        Some("raw_prompt") => TransparencyKind::RawPrompt,
+        Some("tool_stdout") => TransparencyKind::ToolStdout,
+        _ => TransparencyKind::McpJsonRpc,
+    };
+    let body_str = item
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| serde_json::to_string_pretty(item).unwrap_or_else(|_| item.to_string()));
+
+    Some(TransparencyPayload {
+        id: TransparencyBlockId {
+            message_id: message.id,
+            index,
+        },
+        kind,
+        body: Arc::from(body_str),
+    })
+}

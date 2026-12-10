@@ -1,6 +1,6 @@
 [package]
 name = "harness-gui"
-description = "Native desktop engineering harness GUI shell (eframe/egui + wgpu stub)"
+description = "Native desktop engineering harness GUI shell (eframe/egui + egui_dock + wgpu viewport host)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,11 +10,29 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[lib]
+name = "harness_gui"
+path = "src/lib.rs"
+
 [[bin]]
 name = "eng-harness"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { workspace = true }
+crossbeam-queue = "0.3"
+eframe = { version = "0.30", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+egui = "0.30"
+egui_commonmark = "0.19"
+egui_dock = "0.15"
 harness-core = { workspace = true }
+harness-store = { workspace = true }
+parking_lot = "0.12"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
