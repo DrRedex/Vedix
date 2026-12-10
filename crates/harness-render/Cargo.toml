@@ -1,6 +1,6 @@
 [package]
 name = "harness-render"
-description = "wgpu 3D CAD viewer, 2D PCB layer renderer, and headless viewport snapshotter (stub)"
+description = "Pure-Rust wgpu 3D CAD viewer, 2D PCB layer renderer, SVG viewer, and headless viewport snapshotter"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,4 +11,16 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+egui = "0.30"
+egui-wgpu = "0.30"
+gltf = "1.4"
+harness-core = { workspace = true }
+nalgebra = "0.33"
+png = "0.18"
+pollster = "0.4"
+resvg = "0.44"
 serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+wgpu = "23"

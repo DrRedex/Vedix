@@ -50,6 +50,13 @@ impl HarnessApp {
         self.viewports
             .register_slot(slot, self.wgpu_render_state.as_ref())
     }
+
+    /// Registers the default WP4 `wgpu` viewports (`Cad3dViewportSlot` and `Drawing2dViewportSlot`).
+    pub fn register_wp4_slots(&mut self) -> Result<(), ViewportError> {
+        self.register_viewport_slot(Box::new(crate::wp4_slots::Cad3dViewportSlot::new()))?;
+        self.register_viewport_slot(Box::new(crate::wp4_slots::Drawing2dViewportSlot::new()))?;
+        Ok(())
+    }
 }
 
 impl eframe::App for HarnessApp {

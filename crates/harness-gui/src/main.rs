@@ -26,6 +26,12 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Engineering Harness",
         native_options,
-        Box::new(move |cc| Ok(Box::new(HarnessApp::new(cc, store_config)))),
+        Box::new(move |cc| {
+            let mut app = HarnessApp::new(cc, store_config);
+            if let Err(err) = app.register_wp4_slots() {
+                tracing::error!(error = %err, "failed to register WP4 viewport slots");
+            }
+            Ok(Box::new(app))
+        }),
     )
 }

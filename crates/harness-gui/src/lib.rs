@@ -8,6 +8,7 @@ pub mod bridge;
 pub mod dock;
 pub mod state;
 pub mod viewport;
+pub mod wp4_slots;
 
 pub use app::HarnessApp;
 pub use bridge::{
@@ -23,3 +24,4 @@ pub use viewport::{
     ViewportFrameContext, ViewportKind, ViewportPaneId, ViewportPayload, ViewportRegistry,
     ViewportSlot,
 };
+pub use wp4_slots::{Cad3dViewportSlot, Drawing2dViewportSlot};

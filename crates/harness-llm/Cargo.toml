@@ -1,6 +1,6 @@
 [package]
 name = "harness-llm"
-description = "Hybrid local/cloud LLM router, structured outputs, and token/cost accounting (stub)"
+description = "Hybrid local/cloud LLM router, structured outputs, local inference gate, and token/cost accounting"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,27 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+keychain = ["dep:keyring"]
+
 [dependencies]
+async-trait = { workspace = true }
+chrono = { workspace = true }
+futures-util = { workspace = true }
 harness-core = { workspace = true }
+jsonschema = { workspace = true }
+keyring = { version = "3", optional = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
