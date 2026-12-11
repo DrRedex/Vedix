@@ -1,4 +1,4 @@
-# Vedi
+# Vedix (derived from:വെടി which means shot or explosion)
 
 [![Version](https://img.shields.io/badge/version-0.1.0-blue.svg)](Cargo.toml)
 [![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](Cargo.toml)
