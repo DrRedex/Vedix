@@ -20,12 +20,18 @@ use crossbeam_queue::ArrayQueue;
 use harness_core::{
     compile_and_ingest, Artifact, ArtifactId, ArtifactKind, Blake3Hash, CompileAndIngestRequest,
     ContextAssembler, CriticalityTier, Decision, Domain, Iteration, IterationId, IterationStatus,
-    Message, MessageId, MessageRole, OrchestratorError, PromptRegistry, Project, ProjectId, Stage,
+    Message, MessageId, MessageRole, OrchestratorError, Project, ProjectId, PromptRegistry, Stage,
     Stage0IntakeOutput, Stage1PriorArtOutput, Stage2TradeoffsOutput, Stage3FeasibilityOutput,
-    StageFsm, StageGateApproval, StageGateContext, StageGateOutcome, StageLlmPort,
-    StageLlmRequest, StageLlmResponse, StageMcpCall, StageMcpPort, StageMcpResult,
-    StageOrchestrator, StageOrchestratorConfig, Thread, ThreadId, TokenUsage, TransitionOutcome,
-    Verification, VerificationStatus,
+    StageFsm, StageGateApproval, StageGateContext, StageGateOutcome, StageLlmPort, StageLlmRequest,
+    StageLlmResponse, StageMcpCall, StageMcpPort, StageMcpResult, StageOrchestrator,
+    StageOrchestratorConfig, Thread, ThreadId, TokenUsage, TransitionOutcome, Verification,
+    VerificationStatus,
+};
+use harness_docs::{
+    aggregate_packet_data, compare_iterations, compile_master_packet, export_iteration_bundle,
+    export_packet_pdf, recompile_packet_from_cas, BundleExportOptions, CompiledPacket,
+    IterationComparisonReport, MasterPacketCompileOptions, PacketAggregationOptions,
+    RenderablePacket, SnapshotPolicy,
 };
 use harness_store::{HarnessStore, NewArtifactBytes, NewDecision, NewMessage, NewVerification};
 use parking_lot::Mutex;
@@ -86,7 +92,9 @@ impl OrchestrationPorts {
         );
         Ok(Self {
             llm: Arc::new(UnconfiguredPort),
-            mcp: Arc::new(harness_mcp::McpHostStageAdapter::new(Arc::clone(&supervisor))),
+            mcp: Arc::new(harness_mcp::McpHostStageAdapter::new(Arc::clone(
+                &supervisor,
+            ))),
             mcp_host: Some(supervisor),
             prompt_registry: PromptRegistry::bundled_v1(),
             orchestrator_config: StageOrchestratorConfig::default(),
@@ -126,7 +134,10 @@ pub fn resolve_workspace_root() -> PathBuf {
         }
     }
 
-    seeds.into_iter().next().unwrap_or_else(|| PathBuf::from("."))
+    seeds
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Loads an optional TOML/JSON MCP config (explicit `custom_config_path` or `HARNESS_MCP_CONFIG`)
@@ -343,6 +354,24 @@ pub enum UiCommand {
     // Viewport interaction
     SelectViewportArtifact(ArtifactId),
     ViewportEntitySelected(EntityId),
+
+    // WP8 Master Packet preview / export / comparison
+    CompileMasterPacket {
+        iteration_id: IterationId,
+    },
+    ExportPacketPdf {
+        iteration_id: IterationId,
+        dest_path: PathBuf,
+    },
+    ExportReproducibleBundle {
+        iteration_id: IterationId,
+        dest_path: PathBuf,
+    },
+    CompareIterations {
+        base_iteration_id: IterationId,
+        target_iteration_id: IterationId,
+    },
+    ClearIterationComparison,
 }
 
 /// Precomputed Stage Gate Bar state derived off-thread using [`StageFsm::validate_advance`].
@@ -453,6 +482,17 @@ pub struct StageCardsSnapshot {
     pub stage3_feasibility: Option<Arc<Stage3FeasibilityOutput>>,
 }
 
+/// Preview metadata for the compiled Master Packet.
+#[derive(Debug, Clone)]
+pub struct PacketPreviewSnapshot {
+    pub artifact_id: ArtifactId,
+    pub blake3_hash: Blake3Hash,
+    pub page_count: usize,
+    pub page_sizes_pt: Arc<[[f32; 2]]>,
+    pub warnings: Arc<[String]>,
+    pub is_compiling: bool,
+}
+
 /// Immutable, structurally shared UI state snapshot published via `watch::Sender<Arc<AppSnapshot>>`.
 #[derive(Debug, Clone)]
 pub struct AppSnapshot {
@@ -485,6 +525,12 @@ pub struct AppSnapshot {
     // Bottom Dock
     pub active_source: Option<Arc<ParametricSourceSnapshot>>,
     pub telemetry: TelemetrySnapshot,
+
+    // WP8 Master Packet preview / export / iteration comparison
+    pub packet_preview: Option<Arc<PacketPreviewSnapshot>>,
+    pub is_packet_compiling: bool,
+    pub last_export_notice: Option<Arc<str>>,
+    pub iteration_comparison: Option<Arc<IterationComparisonReport>>,
 }
 
 impl Default for AppSnapshot {
@@ -511,6 +557,10 @@ impl Default for AppSnapshot {
             active_viewport_artifact: None,
             active_source: None,
             telemetry: TelemetrySnapshot::default(),
+            packet_preview: None,
+            is_packet_compiling: false,
+            last_export_notice: None,
+            iteration_comparison: None,
         }
     }
 }
@@ -789,6 +839,18 @@ struct BackendState {
     cached_stage_cards: StageCardsSnapshot,
     transparency_cache: HashMap<TransparencyBlockId, Arc<TransparencyPayload>>,
     status_banner: Option<Arc<str>>,
+    cached_compiled_packet: Option<CompiledPacket>,
+    cached_packet_renderable: Option<(ArtifactId, Blake3Hash, Arc<RenderablePacket>)>,
+    packet_preview: Option<Arc<PacketPreviewSnapshot>>,
+    packet_compiled_iteration: Option<IterationId>,
+    is_packet_compiling: bool,
+    last_export_notice: Option<Arc<str>>,
+    iteration_comparison: Option<Arc<IterationComparisonReport>>,
+}
+
+struct PacketCompileOutcome {
+    iteration_id: IterationId,
+    compiled: CompiledPacket,
 }
 
 async fn run_backend_loop(
@@ -871,6 +933,13 @@ async fn run_backend_loop(
         cached_stage_cards: StageCardsSnapshot::default(),
         transparency_cache: HashMap::new(),
         status_banner: None,
+        cached_compiled_packet: None,
+        cached_packet_renderable: None,
+        packet_preview: None,
+        packet_compiled_iteration: None,
+        is_packet_compiling: false,
+        last_export_notice: None,
+        iteration_comparison: None,
     };
 
     if let Err(err) = bootstrap_initial_workspace(&mut state, &streams).await {
@@ -911,8 +980,9 @@ async fn run_backend_loop(
             .collect();
     }
 
-    let (stage_done_tx, mut stage_done_rx) =
-        mpsc::channel::<Result<(Stage, String), String>>(16);
+    let (stage_done_tx, mut stage_done_rx) = mpsc::channel::<Result<(Stage, String), String>>(16);
+    let (packet_done_tx, mut packet_done_rx) =
+        mpsc::channel::<Result<PacketCompileOutcome, String>>(4);
 
     publish_snapshot(&mut state, &snapshot_tx, &streams, &egui_ctx).await;
 
@@ -926,6 +996,7 @@ async fn run_backend_loop(
                     &mut state,
                     first_cmd,
                     &stage_done_tx,
+                    &packet_done_tx,
                     &streams,
                     &egui_ctx,
                 ).await;
@@ -935,6 +1006,7 @@ async fn run_backend_loop(
                         &mut state,
                         next_cmd,
                         &stage_done_tx,
+                        &packet_done_tx,
                         &streams,
                         &egui_ctx,
                     ).await {
@@ -963,6 +1035,30 @@ async fn run_backend_loop(
                             "orchestrator",
                             err_msg,
                         );
+                    }
+                }
+                publish_snapshot(&mut state, &snapshot_tx, &streams, &egui_ctx).await;
+            }
+            Some(packet_outcome) = packet_done_rx.recv() => {
+                state.is_packet_compiling = false;
+                match packet_outcome {
+                    Ok(outcome) => {
+                        let PacketCompileOutcome { iteration_id, compiled } = outcome;
+                        let pdf_artifact = compiled.packet_pdf_artifact.clone();
+                        let pages = compiled.page_count;
+                        cache_compiled_packet(&mut state, iteration_id, compiled, pdf_artifact);
+                        state.status_banner = Some(Arc::from(format!(
+                            "Master packet compiled ({pages} page(s))."
+                        )));
+                        streams.verification_logs.push(
+                            LogLevel::Info,
+                            "wp8",
+                            format!("Compiled Master Engineering Packet ({pages} page(s))."),
+                        );
+                    }
+                    Err(err_msg) => {
+                        state.status_banner = Some(Arc::from(err_msg.clone()));
+                        streams.verification_logs.push(LogLevel::Error, "wp8", err_msg);
                     }
                 }
                 publish_snapshot(&mut state, &snapshot_tx, &streams, &egui_ctx).await;
@@ -1070,6 +1166,14 @@ async fn select_iteration_internal(
     state.active_iteration_id = Some(iter.id);
     state.selected_stage = iter.current_stage;
     state.transparency_cache.clear();
+    state.cached_compiled_packet = None;
+    state.cached_packet_renderable = None;
+    state.packet_preview = None;
+    state.packet_compiled_iteration = None;
+    state.is_packet_compiling = false;
+    state.last_export_notice = None;
+    state.iteration_comparison = None;
+    state.cached_viewport = None;
 
     let threads = state
         .store
@@ -1100,6 +1204,7 @@ async fn handle_command(
     state: &mut BackendState,
     cmd: UiCommand,
     stage_done_tx: &mpsc::Sender<Result<(Stage, String), String>>,
+    packet_done_tx: &mpsc::Sender<Result<PacketCompileOutcome, String>>,
     streams: &StreamBuffers,
     egui_ctx: &egui::Context,
 ) -> bool {
@@ -1190,9 +1295,11 @@ async fn handle_command(
                 }
                 Err(err) => {
                     state.status_banner = Some(Arc::from(format!("Branch failed: {err}")));
-                    streams
-                        .verification_logs
-                        .push(LogLevel::Error, "fsm", format!("Branch failed: {err}"));
+                    streams.verification_logs.push(
+                        LogLevel::Error,
+                        "fsm",
+                        format!("Branch failed: {err}"),
+                    );
                 }
             }
             true
@@ -1287,7 +1394,8 @@ async fn handle_command(
                 return true;
             };
             if state.is_stage_running {
-                state.status_banner = Some(Arc::from("A stage pipeline run is already in progress."));
+                state.status_banner =
+                    Some(Arc::from("A stage pipeline run is already in progress."));
                 return true;
             }
 
@@ -1325,7 +1433,10 @@ async fn handle_command(
             streams.verification_logs.push(
                 LogLevel::Info,
                 "orchestrator",
-                format!("Starting {} pipeline on iteration {iteration_id}", stage.title()),
+                format!(
+                    "Starting {} pipeline on iteration {iteration_id}",
+                    stage.title()
+                ),
             );
 
             let done_tx = stage_done_tx.clone();
@@ -1581,7 +1692,10 @@ async fn handle_command(
             streams.verification_logs.push(
                 LogLevel::Info,
                 "fsm",
-                format!("Revision requested on iteration {iteration_id} at {}", stage.title()),
+                format!(
+                    "Revision requested on iteration {iteration_id} at {}",
+                    stage.title()
+                ),
             );
             true
         }
@@ -1624,13 +1738,19 @@ async fn handle_command(
                         iter.version_tag, iter.status
                     );
                     state.status_banner = Some(Arc::from(msg.as_str()));
-                    streams.verification_logs.push(LogLevel::Error, "verify", msg);
+                    streams
+                        .verification_logs
+                        .push(LogLevel::Error, "verify", msg);
                     return true;
                 }
                 Err(err) => {
-                    let msg = format!("Recompile rejected: failed loading iteration {iteration_id}: {err}");
+                    let msg = format!(
+                        "Recompile rejected: failed loading iteration {iteration_id}: {err}"
+                    );
                     state.status_banner = Some(Arc::from(msg.as_str()));
-                    streams.verification_logs.push(LogLevel::Error, "verify", msg);
+                    streams
+                        .verification_logs
+                        .push(LogLevel::Error, "verify", msg);
                     return true;
                 }
                 Ok(_) => {}
@@ -1678,47 +1798,48 @@ async fn handle_command(
             if let Some(orch) = state.orchestrator.clone() {
                 let cfg = orch.config();
                 let stem = strip_source_extension(&logical_name);
-                let compile_spec: Result<(String, String, serde_json::Value, Domain), String> = match (domain, &kind) {
-                    (Domain::Mechanical, ArtifactKind::CadScript) => Ok((
-                        cfg.cad_mcp_server.clone(),
-                        "cad_compile_parametric".to_owned(),
-                        json!({
-                            "source_code": source_for_compile,
-                            "engine": "cadquery",
-                            "logical_name": stem,
-                            "export_formats": ["step", "stl", "3mf", "glb"],
-                            "timeout_ms": cfg.stage4_tool_timeout_ms,
-                        }),
-                        Domain::Mechanical,
-                    )),
-                    (Domain::Pcb, ArtifactKind::PcbScript) => Ok((
-                        cfg.eda_mcp_server.clone(),
-                        "eda_compile_board".to_owned(),
-                        json!({
-                            "source_code": source_for_compile,
-                            "source_format": "py_kicad",
-                            "logical_name": stem,
-                            "run_erc_drc": true,
-                            "export_fab": true,
-                            "fail_on_drc_errors": false,
-                            "timeout_ms": cfg.stage4_tool_timeout_ms,
-                        }),
-                        Domain::Pcb,
-                    )),
-                    (Domain::Software | Domain::System, ArtifactKind::IcdJson) => {
-                        match serde_json::from_str::<serde_json::Value>(&source_for_compile) {
-                            Ok(icd_val) => Ok((
-                                cfg.sw_mcp_server.clone(),
-                                "sw_validate_icd_and_openapi".to_owned(),
-                                json!({ "icd_json": icd_val, "openapi_yaml": null }),
-                                domain,
-                            )),
-                            Err(e) => Err(format!("Invalid ICD JSON: {e}")),
+                let compile_spec: Result<(String, String, serde_json::Value, Domain), String> =
+                    match (domain, &kind) {
+                        (Domain::Mechanical, ArtifactKind::CadScript) => Ok((
+                            cfg.cad_mcp_server.clone(),
+                            "cad_compile_parametric".to_owned(),
+                            json!({
+                                "source_code": source_for_compile,
+                                "engine": "cadquery",
+                                "logical_name": stem,
+                                "export_formats": ["step", "stl", "3mf", "glb"],
+                                "timeout_ms": cfg.stage4_tool_timeout_ms,
+                            }),
+                            Domain::Mechanical,
+                        )),
+                        (Domain::Pcb, ArtifactKind::PcbScript) => Ok((
+                            cfg.eda_mcp_server.clone(),
+                            "eda_compile_board".to_owned(),
+                            json!({
+                                "source_code": source_for_compile,
+                                "source_format": "py_kicad",
+                                "logical_name": stem,
+                                "run_erc_drc": true,
+                                "export_fab": true,
+                                "fail_on_drc_errors": false,
+                                "timeout_ms": cfg.stage4_tool_timeout_ms,
+                            }),
+                            Domain::Pcb,
+                        )),
+                        (Domain::Software | Domain::System, ArtifactKind::IcdJson) => {
+                            match serde_json::from_str::<serde_json::Value>(&source_for_compile) {
+                                Ok(icd_val) => Ok((
+                                    cfg.sw_mcp_server.clone(),
+                                    "sw_validate_icd_and_openapi".to_owned(),
+                                    json!({ "icd_json": icd_val, "openapi_yaml": null }),
+                                    domain,
+                                )),
+                                Err(e) => Err(format!("Invalid ICD JSON: {e}")),
+                            }
                         }
-                    }
-                    (Domain::Software, ArtifactKind::OpenApiYaml) => {
-                        let locked_icd = load_latest_icd_json(&state.store, iteration_id).await;
-                        match locked_icd {
+                        (Domain::Software, ArtifactKind::OpenApiYaml) => {
+                            let locked_icd = load_latest_icd_json(&state.store, iteration_id).await;
+                            match locked_icd {
                             Some(icd_val) => Ok((
                                 cfg.sw_mcp_server.clone(),
                                 "sw_validate_icd_and_openapi".to_owned(),
@@ -1727,24 +1848,38 @@ async fn handle_command(
                             )),
                             None => Err("Cannot validate OpenAPI YAML without a locked CrossDomainIcdV2 artifact".to_owned()),
                         }
-                    }
-                    (Domain::Software, ArtifactKind::Other(fmt)) if fmt == "dot" || fmt == "mermaid" => Ok((
-                        cfg.sw_mcp_server.clone(),
-                        "sw_render_diagram_svg".to_owned(),
-                        json!({
-                            "source": source_for_compile,
-                            "format": fmt,
-                            "logical_name": stem,
-                            "theme": "dark",
-                        }),
-                        Domain::Software,
-                    )),
-                    (Domain::Software, ArtifactKind::SwSpec) => {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&source_for_compile) {
-                            if let Some(target_stack) = val.get("target_stack").and_then(|v| v.as_str()) {
-                                let sw_spec = val.get("sw_spec_json").cloned().unwrap_or_else(|| val.clone());
-                                let openapi = val.get("openapi_yaml").and_then(|v| v.as_str()).map(str::to_owned);
-                                match load_latest_icd_json(&state.store, iteration_id).await {
+                        }
+                        (Domain::Software, ArtifactKind::Other(fmt))
+                            if fmt == "dot" || fmt == "mermaid" =>
+                        {
+                            Ok((
+                                cfg.sw_mcp_server.clone(),
+                                "sw_render_diagram_svg".to_owned(),
+                                json!({
+                                    "source": source_for_compile,
+                                    "format": fmt,
+                                    "logical_name": stem,
+                                    "theme": "dark",
+                                }),
+                                Domain::Software,
+                            ))
+                        }
+                        (Domain::Software, ArtifactKind::SwSpec) => {
+                            if let Ok(val) =
+                                serde_json::from_str::<serde_json::Value>(&source_for_compile)
+                            {
+                                if let Some(target_stack) =
+                                    val.get("target_stack").and_then(|v| v.as_str())
+                                {
+                                    let sw_spec = val
+                                        .get("sw_spec_json")
+                                        .cloned()
+                                        .unwrap_or_else(|| val.clone());
+                                    let openapi = val
+                                        .get("openapi_yaml")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_owned);
+                                    match load_latest_icd_json(&state.store, iteration_id).await {
                                     Some(icd_val) => Ok((
                                         cfg.sw_mcp_server.clone(),
                                         "sw_generate_scaffold".to_owned(),
@@ -1759,37 +1894,42 @@ async fn handle_command(
                                     )),
                                     None => Err("Cannot generate software scaffold without locked CrossDomainIcdV2".to_owned()),
                                 }
-                            } else if let Some(dot_src) = val.get("diagram_dot").and_then(|v| v.as_str()) {
+                                } else if let Some(dot_src) =
+                                    val.get("diagram_dot").and_then(|v| v.as_str())
+                                {
+                                    Ok((
+                                        cfg.sw_mcp_server.clone(),
+                                        "sw_render_diagram_svg".to_owned(),
+                                        json!({
+                                            "source": dot_src,
+                                            "format": "dot",
+                                            "logical_name": stem,
+                                            "theme": "dark",
+                                        }),
+                                        Domain::Software,
+                                    ))
+                                } else {
+                                    Err("SwSpec JSON has neither `target_stack` nor `diagram_dot`"
+                                        .to_owned())
+                                }
+                            } else {
                                 Ok((
                                     cfg.sw_mcp_server.clone(),
                                     "sw_render_diagram_svg".to_owned(),
                                     json!({
-                                        "source": dot_src,
+                                        "source": source_for_compile,
                                         "format": "dot",
                                         "logical_name": stem,
                                         "theme": "dark",
                                     }),
                                     Domain::Software,
                                 ))
-                            } else {
-                                Err("SwSpec JSON has neither `target_stack` nor `diagram_dot`".to_owned())
                             }
-                        } else {
-                            Ok((
-                                cfg.sw_mcp_server.clone(),
-                                "sw_render_diagram_svg".to_owned(),
-                                json!({
-                                    "source": source_for_compile,
-                                    "format": "dot",
-                                    "logical_name": stem,
-                                    "theme": "dark",
-                                }),
-                                Domain::Software,
-                            ))
                         }
-                    }
-                    _ => Err(format!("No live-edit compiler registered for ({domain}, {kind})")),
-                };
+                        _ => Err(format!(
+                            "No live-edit compiler registered for ({domain}, {kind})"
+                        )),
+                    };
 
                 match compile_spec {
                     Ok((server_name, tool_name, arguments, target_domain)) => {
@@ -1859,10 +1999,7 @@ async fn handle_command(
                                         status: VerificationStatus::Failed,
                                         metrics_json: serde_json::to_value(&mcp_err)
                                             .unwrap_or(serde_json::Value::Null),
-                                        report_md: format!(
-                                            "{err_msg}\n\n{}",
-                                            mcp_err.traceback
-                                        ),
+                                        report_md: format!("{err_msg}\n\n{}", mcp_err.traceback),
                                     })
                                     .await;
                                 state.status_banner = Some(Arc::from(err_msg.as_str()));
@@ -1875,7 +2012,9 @@ async fn handle_command(
                             Err(err) => {
                                 let err_msg = format!("Recompile failed: {err}");
                                 state.status_banner = Some(Arc::from(err_msg.as_str()));
-                                streams.verification_logs.push(LogLevel::Error, "verify", err_msg);
+                                streams
+                                    .verification_logs
+                                    .push(LogLevel::Error, "verify", err_msg);
                             }
                         }
                     }
@@ -1891,7 +2030,9 @@ async fn handle_command(
                             })
                             .await;
                         state.status_banner = Some(Arc::from(msg.as_str()));
-                        streams.verification_logs.push(LogLevel::Error, "verify", msg);
+                        streams
+                            .verification_logs
+                            .push(LogLevel::Error, "verify", msg);
                     }
                 }
             }
@@ -1922,6 +2063,311 @@ async fn handle_command(
             );
             egui_ctx.request_repaint();
             had_banner
+        }
+        UiCommand::CompileMasterPacket { iteration_id } => {
+            if state.is_packet_compiling {
+                streams.verification_logs.push(
+                    LogLevel::Warn,
+                    "wp8",
+                    "Master packet compilation is already running.",
+                );
+                return true;
+            }
+            match state.store.get_iteration(iteration_id).await {
+                Ok(iter) if iter.status.is_mutable() => {}
+                Ok(iter) => {
+                    let msg = format!(
+                        "Master packet compilation rejected: iteration {} is {:?}. Branch a new iteration first.",
+                        iter.version_tag, iter.status
+                    );
+                    state.status_banner = Some(Arc::from(msg.as_str()));
+                    streams.verification_logs.push(LogLevel::Error, "wp8", msg);
+                    return true;
+                }
+                Err(err) => {
+                    let msg = format!("Master packet compilation failed: {err}");
+                    state.status_banner = Some(Arc::from(msg.as_str()));
+                    streams.verification_logs.push(LogLevel::Error, "wp8", msg);
+                    return true;
+                }
+            }
+
+            state.is_packet_compiling = true;
+            state.last_export_notice = None;
+            streams.verification_logs.push(
+                LogLevel::Info,
+                "wp8",
+                format!("Compiling Master Engineering Packet for iteration {iteration_id}..."),
+            );
+            let store = Arc::clone(&state.store);
+            let done_tx = packet_done_tx.clone();
+            let options = MasterPacketCompileOptions {
+                persist_to_store: true,
+                fixed_date: None,
+                snapshot_policy: SnapshotPolicy::BestEffort,
+                include_cad_section_view: true,
+                cad_snapshot_size: (1200, 900),
+                pcb_snapshot_size: (1200, 900),
+            };
+            tokio::spawn(async move {
+                let result = compile_master_packet(store.as_ref(), iteration_id, &options)
+                    .await
+                    .map(|compiled| PacketCompileOutcome {
+                        iteration_id,
+                        compiled,
+                    })
+                    .map_err(|error| error.to_string());
+                let _ = done_tx.send(result).await;
+            });
+            true
+        }
+        UiCommand::ExportPacketPdf {
+            iteration_id,
+            dest_path,
+        } => {
+            if !ensure_packet_compiled(state, iteration_id, streams).await {
+                return true;
+            }
+            let Some(compiled) = state.cached_compiled_packet.as_ref() else {
+                return true;
+            };
+            match export_packet_pdf(compiled, &dest_path) {
+                Ok(()) => {
+                    let notice = format!("PDF exported to {}", dest_path.display());
+                    state.last_export_notice = Some(Arc::from(notice.as_str()));
+                    state.status_banner = Some(Arc::from(notice.as_str()));
+                    streams
+                        .verification_logs
+                        .push(LogLevel::Info, "wp8", notice);
+                }
+                Err(error) => {
+                    let notice = format!("PDF export failed: {error}");
+                    state.last_export_notice = Some(Arc::from(notice.as_str()));
+                    state.status_banner = Some(Arc::from(notice.as_str()));
+                    streams
+                        .verification_logs
+                        .push(LogLevel::Error, "wp8", notice);
+                }
+            }
+            true
+        }
+        UiCommand::ExportReproducibleBundle {
+            iteration_id,
+            dest_path,
+        } => {
+            if !ensure_packet_compiled(state, iteration_id, streams).await {
+                return true;
+            }
+            let aggregation_options = PacketAggregationOptions {
+                snapshot_policy: SnapshotPolicy::BestEffort,
+                include_cad_section_view: true,
+                cad_snapshot_size: (1200, 900),
+                pcb_snapshot_size: (1200, 900),
+                generated_at: None,
+            };
+            match aggregate_packet_data(&state.store, iteration_id, &aggregation_options).await {
+                Ok(model) => {
+                    let Some(compiled) = state.cached_compiled_packet.as_ref() else {
+                        return true;
+                    };
+                    match export_iteration_bundle(
+                        &state.store,
+                        iteration_id,
+                        &model,
+                        compiled,
+                        &dest_path,
+                        &BundleExportOptions::default(),
+                    )
+                    .await
+                    {
+                        Ok(report) => {
+                            let notice = format!(
+                                "ZIP bundle exported to {} ({} bytes, BLAKE3 {}...)",
+                                dest_path.display(),
+                                report.size_bytes,
+                                &report.zip_blake3[..12.min(report.zip_blake3.len())]
+                            );
+                            state.last_export_notice = Some(Arc::from(notice.as_str()));
+                            state.status_banner = Some(Arc::from(notice.as_str()));
+                            streams
+                                .verification_logs
+                                .push(LogLevel::Info, "wp8", notice);
+                        }
+                        Err(error) => {
+                            let notice = format!("ZIP bundle export failed: {error}");
+                            state.last_export_notice = Some(Arc::from(notice.as_str()));
+                            state.status_banner = Some(Arc::from(notice.as_str()));
+                            streams
+                                .verification_logs
+                                .push(LogLevel::Error, "wp8", notice);
+                        }
+                    }
+                }
+                Err(error) => {
+                    let notice = format!("ZIP bundle aggregation failed: {error}");
+                    state.last_export_notice = Some(Arc::from(notice.as_str()));
+                    state.status_banner = Some(Arc::from(notice.as_str()));
+                    streams
+                        .verification_logs
+                        .push(LogLevel::Error, "wp8", notice);
+                }
+            }
+            true
+        }
+        UiCommand::CompareIterations {
+            base_iteration_id,
+            target_iteration_id,
+        } => {
+            match compare_iterations(&state.store, base_iteration_id, target_iteration_id).await {
+                Ok(report) => {
+                    state.iteration_comparison = Some(Arc::new(report));
+                    streams.verification_logs.push(
+                        LogLevel::Info,
+                        "wp8",
+                        format!("Compared iterations {base_iteration_id} -> {target_iteration_id}"),
+                    );
+                }
+                Err(error) => {
+                    state.status_banner =
+                        Some(Arc::from(format!("Iteration comparison failed: {error}")));
+                    streams.verification_logs.push(
+                        LogLevel::Error,
+                        "wp8",
+                        format!("Iteration comparison failed: {error}"),
+                    );
+                }
+            }
+            true
+        }
+        UiCommand::ClearIterationComparison => {
+            state.iteration_comparison = None;
+            streams.verification_logs.push(
+                LogLevel::Info,
+                "wp8",
+                "Cleared iteration comparison view.",
+            );
+            true
+        }
+    }
+}
+
+fn cache_compiled_packet(
+    state: &mut BackendState,
+    iteration_id: IterationId,
+    compiled: CompiledPacket,
+    packet_pdf: Option<Artifact>,
+) {
+    let page_count = compiled.page_count;
+    let warnings: Arc<[String]> = Arc::from(
+        compiled
+            .warnings
+            .iter()
+            .map(|warning| warning.message.clone())
+            .collect::<Vec<_>>(),
+    );
+    let page_sizes_pt: Arc<[[f32; 2]]> = Arc::from(compiled.renderable.page_sizes_pt().to_vec());
+
+    if let Some(pdf) = packet_pdf {
+        state.packet_preview = Some(Arc::new(PacketPreviewSnapshot {
+            artifact_id: pdf.id,
+            blake3_hash: pdf.blake3_hash.clone(),
+            page_count,
+            page_sizes_pt,
+            warnings,
+            is_compiling: false,
+        }));
+        state.active_viewport_artifact_id = Some(pdf.id);
+        state.cached_packet_renderable = Some((
+            pdf.id,
+            pdf.blake3_hash.clone(),
+            Arc::new(compiled.renderable.clone()),
+        ));
+        state.cached_viewport = None;
+    }
+
+    state.packet_compiled_iteration = Some(iteration_id);
+    state.cached_compiled_packet = Some(compiled);
+}
+
+fn latest_artifact_of_kind<'a>(
+    artifacts: &'a [Artifact],
+    kind: &ArtifactKind,
+) -> Option<&'a Artifact> {
+    artifacts
+        .iter()
+        .filter(|artifact| &artifact.kind == kind)
+        .max_by_key(|artifact| (artifact.created_at, artifact.id))
+}
+
+async fn ensure_packet_compiled(
+    state: &mut BackendState,
+    iteration_id: IterationId,
+    streams: &StreamBuffers,
+) -> bool {
+    if state.packet_compiled_iteration == Some(iteration_id)
+        && state.cached_compiled_packet.is_some()
+    {
+        return true;
+    }
+
+    let artifacts = match state
+        .store
+        .list_artifacts_for_iteration(iteration_id, Some(Stage::MasterPacket))
+        .await
+    {
+        Ok(artifacts) => artifacts,
+        Err(error) => {
+            let message = format!("Could not load Stage 6 artifacts: {error}");
+            state.status_banner = Some(Arc::from(message.as_str()));
+            streams
+                .verification_logs
+                .push(LogLevel::Error, "wp8", message);
+            return false;
+        }
+    };
+    let pdf_artifact = latest_artifact_of_kind(&artifacts, &ArtifactKind::PacketPdf).cloned();
+    let source_id = pdf_artifact.as_ref().and_then(|artifact| {
+        artifact
+            .metadata_json
+            .get("source_typst_artifact_id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| value.parse::<ArtifactId>().ok())
+    });
+    let typst_source = artifacts
+        .iter()
+        .filter(|artifact| artifact.kind == ArtifactKind::TypstSource)
+        .find(|artifact| Some(artifact.id) == source_id)
+        .or_else(|| latest_artifact_of_kind(&artifacts, &ArtifactKind::TypstSource))
+        .cloned();
+
+    let Some(typst_source) = typst_source else {
+        let message =
+            "Packet PDF is present but its paired TypstSource artifact is missing; launch a fresh compile."
+                .to_owned();
+        state.status_banner = Some(Arc::from(message.as_str()));
+        streams
+            .verification_logs
+            .push(LogLevel::Warn, "wp8", message);
+        return false;
+    };
+
+    match recompile_packet_from_cas(&state.store, &typst_source).await {
+        Ok(compiled) => {
+            cache_compiled_packet(state, iteration_id, compiled, pdf_artifact);
+            streams.verification_logs.push(
+                LogLevel::Info,
+                "wp8",
+                "Reconstructed Master Packet renderable from TypstSource + CAS assets.",
+            );
+            true
+        }
+        Err(error) => {
+            let message = format!("Cold-start packet recompilation failed: {error}");
+            state.status_banner = Some(Arc::from(message.as_str()));
+            streams
+                .verification_logs
+                .push(LogLevel::Error, "wp8", message);
+            false
         }
     }
 }
@@ -2042,10 +2488,10 @@ async fn publish_snapshot(
                 if *cached_id == art.id && *cached_hash == art.blake3_hash {
                     Some(Arc::clone(cached_arc))
                 } else {
-                    load_and_cache_viewport(state, art).await
+                    load_and_cache_viewport(state, art, streams).await
                 }
             } else {
-                load_and_cache_viewport(state, art).await
+                load_and_cache_viewport(state, art, streams).await
             }
         } else {
             state.cached_viewport = None;
@@ -2113,6 +2559,10 @@ async fn publish_snapshot(
         active_viewport_artifact,
         active_source,
         telemetry,
+        packet_preview: state.packet_preview.clone(),
+        is_packet_compiling: state.is_packet_compiling,
+        last_export_notice: state.last_export_notice.clone(),
+        iteration_comparison: state.iteration_comparison.clone(),
     });
 
     let _ = snapshot_tx.send(snapshot);
@@ -2312,7 +2762,10 @@ async fn load_and_cache_source(
             streams.verification_logs.push(
                 LogLevel::Warn,
                 "cas",
-                format!("Could not read source artifact `{}`: {err}", art.logical_name),
+                format!(
+                    "Could not read source artifact `{}`: {err}",
+                    art.logical_name
+                ),
             );
             state.cached_source = None;
             None
@@ -2323,13 +2776,52 @@ async fn load_and_cache_source(
 async fn load_and_cache_viewport(
     state: &mut BackendState,
     art: &Artifact,
+    streams: &StreamBuffers,
 ) -> Option<Arc<ViewportArtifact>> {
-    let payload = match state.store.read_cas_bytes(&art.blake3_hash).await {
-        Ok(bytes) => ViewportPayload::Bytes(Arc::from(bytes)),
-        Err(_) => ViewportPayload::CasReference {
-            hash: art.blake3_hash.clone(),
-            size_bytes: art.size_bytes,
-        },
+    let payload = if art.kind == ArtifactKind::PacketPdf {
+        let cached_document = state
+            .cached_packet_renderable
+            .as_ref()
+            .filter(|(id, hash, _)| *id == art.id && *hash == art.blake3_hash)
+            .map(|(_, _, document)| Arc::clone(document));
+        let document = match cached_document {
+            Some(document) => Some(document),
+            None => {
+                if ensure_packet_compiled(state, art.iteration_id, streams).await {
+                    state
+                        .cached_packet_renderable
+                        .as_ref()
+                        .filter(|(id, hash, _)| *id == art.id && *hash == art.blake3_hash)
+                        .map(|(_, _, document)| Arc::clone(document))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(document) = document {
+            ViewportPayload::PacketDocument(document)
+        } else {
+            streams.verification_logs.push(
+                LogLevel::Warn,
+                "wp8",
+                format!(
+                    "Packet PDF `{}` has no reconstructable Typst document; preview disabled.",
+                    art.logical_name
+                ),
+            );
+            ViewportPayload::CasReference {
+                hash: art.blake3_hash.clone(),
+                size_bytes: art.size_bytes,
+            }
+        }
+    } else {
+        match state.store.read_cas_bytes(&art.blake3_hash).await {
+            Ok(bytes) => ViewportPayload::Bytes(Arc::from(bytes)),
+            Err(_) => ViewportPayload::CasReference {
+                hash: art.blake3_hash.clone(),
+                size_bytes: art.size_bytes,
+            },
+        }
     };
     state.viewport_revision = state.viewport_revision.saturating_add(1);
     let vp = ViewportArtifact::from_artifact(art, state.viewport_revision, payload).map(Arc::new);

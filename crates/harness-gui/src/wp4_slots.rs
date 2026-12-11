@@ -14,9 +14,7 @@ fn map_actions(actions: Vec<ViewportAction>) -> Vec<ViewportEvent> {
         .into_iter()
         .map(|a| match a {
             ViewportAction::EntitySelected(id) => ViewportEvent::EntitySelected(EntityId(id)),
-            ViewportAction::EntityHovered(opt) => {
-                ViewportEvent::EntityHovered(opt.map(EntityId))
-            }
+            ViewportAction::EntityHovered(opt) => ViewportEvent::EntityHovered(opt.map(EntityId)),
             ViewportAction::Status(msg) => ViewportEvent::StatusMessage(msg),
         })
         .collect()
@@ -90,6 +88,14 @@ impl ViewportSlot for Cad3dViewportSlot {
                 ));
                 return;
             }
+            ViewportPayload::PacketDocument(_) => {
+                self.inner.clear(wgpu);
+                self.last_error = Some(format!(
+                    "3D viewport received a Typst packet document for '{}'",
+                    art.label
+                ));
+                return;
+            }
         };
 
         let parsed = match art.artifact_kind {
@@ -122,11 +128,7 @@ impl ViewportSlot for Cad3dViewportSlot {
         self.inner.toolbar_ui(ui);
     }
 
-    fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &ViewportFrameContext<'_>,
-    ) -> Vec<ViewportEvent> {
+    fn ui(&mut self, ui: &mut egui::Ui, ctx: &ViewportFrameContext<'_>) -> Vec<ViewportEvent> {
         if let Some(err) = &self.last_error {
             ui.colored_label(egui::Color32::from_rgb(245, 165, 110), err);
         }
@@ -207,6 +209,14 @@ impl ViewportSlot for Drawing2dViewportSlot {
                 ));
                 return;
             }
+            ViewportPayload::PacketDocument(_) => {
+                self.inner.clear(wgpu);
+                self.last_error = Some(format!(
+                    "2D viewport received a Typst packet document for '{}'",
+                    art.label
+                ));
+                return;
+            }
         };
 
         if let Err(err) = self.inner.sync_bytes(&art.artifact_kind, bytes, wgpu) {
@@ -219,11 +229,7 @@ impl ViewportSlot for Drawing2dViewportSlot {
         self.inner.toolbar_ui(ui);
     }
 
-    fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &ViewportFrameContext<'_>,
-    ) -> Vec<ViewportEvent> {
+    fn ui(&mut self, ui: &mut egui::Ui, ctx: &ViewportFrameContext<'_>) -> Vec<ViewportEvent> {
         if let Some(err) = &self.last_error {
             ui.colored_label(egui::Color32::from_rgb(245, 165, 110), err);
         }

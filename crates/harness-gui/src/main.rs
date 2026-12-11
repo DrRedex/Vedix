@@ -16,10 +16,8 @@ fn main() -> eframe::Result<()> {
 
     let workspace_root = resolve_workspace_root();
     let custom_mcp_cfg = std::env::var_os("HARNESS_MCP_CONFIG").map(PathBuf::from);
-    let desktop_ports = OrchestrationPorts::default_wp6_desktop(
-        &workspace_root,
-        custom_mcp_cfg.as_deref(),
-    );
+    let desktop_ports =
+        OrchestrationPorts::default_wp6_desktop(&workspace_root, custom_mcp_cfg.as_deref());
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -43,6 +41,9 @@ fn main() -> eframe::Result<()> {
             };
             if let Err(err) = app.register_wp4_slots() {
                 tracing::error!(error = %err, "failed to register WP4 viewport slots");
+            }
+            if let Err(err) = app.register_wp8_slots() {
+                tracing::error!(error = %err, "failed to register WP8 packet preview slot");
             }
             Ok(Box::new(app))
         }),

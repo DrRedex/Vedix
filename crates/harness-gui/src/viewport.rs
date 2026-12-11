@@ -55,7 +55,7 @@ impl ViewportKind {
 ///
 /// Payloads are always read from the BLAKE3 CAS off the UI thread so [`ViewportSlot::sync_artifact`]
 /// and [`ViewportSlot::ui`] never perform blocking filesystem I/O.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ViewportPayload {
     /// Raw binary artifact bytes (e.g., GLB/STEP/STL/PDF).
     Bytes(Arc<[u8]>),
@@ -63,6 +63,32 @@ pub enum ViewportPayload {
     Text(Arc<str>),
     /// Metadata-only reference when bytes are not yet loaded or exceed inline budget.
     CasReference { hash: Blake3Hash, size_bytes: u64 },
+    /// Layouted Typst packet document for non-blocking page rasterization.
+    PacketDocument(Arc<harness_docs::RenderablePacket>),
+}
+
+impl std::fmt::Debug for ViewportPayload {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bytes(bytes) => formatter
+                .debug_tuple("Bytes")
+                .field(&format_args!("{} bytes", bytes.len()))
+                .finish(),
+            Self::Text(text) => formatter
+                .debug_tuple("Text")
+                .field(&format_args!("{} chars", text.len()))
+                .finish(),
+            Self::CasReference { hash, size_bytes } => formatter
+                .debug_struct("CasReference")
+                .field("hash", hash)
+                .field("size_bytes", size_bytes)
+                .finish(),
+            Self::PacketDocument(document) => formatter
+                .debug_struct("PacketDocument")
+                .field("page_count", &document.page_count())
+                .finish(),
+        }
+    }
 }
 
 impl ViewportPayload {
@@ -72,6 +98,7 @@ impl ViewportPayload {
             Self::Bytes(b) => b.len() as u64,
             Self::Text(s) => s.len() as u64,
             Self::CasReference { size_bytes, .. } => *size_bytes,
+            Self::PacketDocument(document) => document.page_count() as u64,
         }
     }
 }
@@ -92,7 +119,11 @@ pub struct ViewportArtifact {
 impl ViewportArtifact {
     /// Constructs a [`ViewportArtifact`] from a WP1 [`Artifact`] metadata record and pre-loaded payload.
     #[must_use]
-    pub fn from_artifact(artifact: &Artifact, revision: u64, payload: ViewportPayload) -> Option<Self> {
+    pub fn from_artifact(
+        artifact: &Artifact,
+        revision: u64,
+        payload: ViewportPayload,
+    ) -> Option<Self> {
         let kind = ViewportKind::from_artifact_kind(&artifact.kind)?;
         Some(Self {
             artifact_id: artifact.id,
@@ -167,11 +198,7 @@ pub trait ViewportSlot: Send {
     fn toolbar_ui(&mut self, _ui: &mut egui::Ui) {}
 
     /// Renders the viewport body into `ui` and returns any interaction events from this frame.
-    fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &ViewportFrameContext<'_>,
-    ) -> Vec<ViewportEvent>;
+    fn ui(&mut self, ui: &mut egui::Ui, ctx: &ViewportFrameContext<'_>) -> Vec<ViewportEvent>;
 
     /// Releases GPU resources on application teardown.
     fn teardown(&mut self, _wgpu: &eframe::egui_wgpu::RenderState) {}
@@ -218,11 +245,7 @@ impl ViewportSlot for PlaceholderViewportSlot {
         ui.checkbox(&mut self.show_grid_hint, "Grid");
     }
 
-    fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &ViewportFrameContext<'_>,
-    ) -> Vec<ViewportEvent> {
+    fn ui(&mut self, ui: &mut egui::Ui, ctx: &ViewportFrameContext<'_>) -> Vec<ViewportEvent> {
         let mut events = Vec::new();
         let available = ui.available_size();
         egui::Frame::canvas(ui.style())
@@ -253,10 +276,7 @@ impl ViewportSlot for PlaceholderViewportSlot {
                             ui.label(format!("Modality: {}", art.kind.label()));
                             ui.label(format!("Artifact kind: {}", art.artifact_kind));
                             ui.label(format!("Path: {}", art.file_path));
-                            ui.monospace(format!(
-                                "BLAKE3: {}...",
-                                &art.blake3_hash.as_str()[..16]
-                            ));
+                            ui.monospace(format!("BLAKE3: {}...", &art.blake3_hash.as_str()[..16]));
                             ui.label(format!("Payload size: {} bytes", art.payload.byte_len()));
                             if ui.button("Simulate Entity Pick").clicked() {
                                 events.push(ViewportEvent::EntitySelected(EntityId(format!(
@@ -355,11 +375,8 @@ impl ViewportRegistry {
         self.force_resync = false;
         self.last_synced_key = next_key;
 
-        let matched_idx = artifact.and_then(|art| {
-            self.slots
-                .iter()
-                .rposition(|slot| slot.supports(art.kind))
-        });
+        let matched_idx =
+            artifact.and_then(|art| self.slots.iter().rposition(|slot| slot.supports(art.kind)));
         let prev_slot_idx = self.active_slot_idx;
         self.active_slot_idx = matched_idx;
 

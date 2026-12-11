@@ -1,2 +1,7 @@
 # Rust build artifacts
 /target
+# env forlder
+.env
+# Local OpenCode tooling
+.opencode/
+opencode.jsonc

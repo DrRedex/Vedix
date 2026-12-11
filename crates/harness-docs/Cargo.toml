@@ -1,6 +1,6 @@
 [package]
 name = "harness-docs"
-description = "Embedded Typst Master Engineering Packet compiler and source bundle exporter (stub)"
+description = "Embedded Typst Master Engineering Packet compiler and source bundle exporter (pure Rust, fully offline)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,4 +11,22 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+blake3 = { workspace = true }
+chrono = { workspace = true }
+csv = "1.3"
+harness-core = { workspace = true }
+harness-render = { workspace = true }
+harness-store = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+similar = "2.7"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+typst = "0.13.1"
+typst-assets = { version = "0.13.1", features = ["fonts"] }
+typst-pdf = "0.13.1"
+typst-render = "0.13.1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

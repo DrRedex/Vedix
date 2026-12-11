@@ -563,3 +563,93 @@ This section locks the verification contracts implemented by `harness-verify` an
    - With a store, the Markdown `ArtifactKind::IntegrationReport` is persisted, and one `Verification` per deterministic check is written with `CriticalityTier::Tier3Integration`; `Stage5AuditReport.verification_ids` contains their IDs.
    - `WaiverRecord { engineer_rationale, approved_by, finding_ids, target_verification_id, target_artifact_id }` requires non-empty rationale/approver/findings and at least one target. `to_integration_waiver()` maps it to `IntegrationWaiver`; `apply_stage5_action(...)` commits a `Decision` at `Stage::IntegrationAudit` with `constraint_json = {"waiver": ...}`.
    - A committed waiver is recognized by `Decision::valid_waivers()` and `StageFsm::validate_advance`, unlocking `Stage::IntegrationAudit` → `Stage::MasterPacket` only after failed Tier 3 verifications are covered.
+
+---
+
+## 11. WP8: Master Engineering Packet Engine, Preview & Iteration Comparison
+
+This section locks the WP8 contracts implemented by `harness-docs` and the WP8 additions in `harness-gui`. The packet engine is fully embedded: no `typst` CLI, LaTeX, Pandoc, browser, network call, or `@preview/...` package fetch is permitted at build time or runtime.
+
+### 11.1 Crate & MSRV Matrix
+
+1. **Workspace baseline (unchanged):**
+   - `edition = "2021"`, `rust-version = "1.80"`, workspace lint `unsafe_code = "forbid"`.
+   - `harness-docs` declares `#![forbid(unsafe_code)]`.
+2. **Pinned packet dependencies (`crates/harness-docs/Cargo.toml`):**
+   - `typst = "0.13.1"`, `typst-pdf = "0.13.1"`, `typst-render = "0.13.1"`.
+   - `typst-assets = { version = "0.13.1", features = ["fonts"] }`.
+   - `similar = "2.7"` for line diffs.
+   - `zip = { version = "2", default-features = false, features = ["deflate"] }`.
+   - `csv = "1.3"` for forgiving KiCad/EDA BOM parsing.
+3. **Offline/pure-Rust invariant:**
+   - All Typst layout, PDF export, rasterization, Markdown, BibTeX sanitization, BOM parsing, ZIP creation, and BLAKE3 hashing are in-process Rust.
+   - No external binary execution, shell-out, HTTP, package download, or `@preview/...` resolution exists in the packet path.
+
+### 11.2 `harness-docs` Public APIs & Invariants
+
+1. **Embedded Typst world and rasterization:**
+   - `HarnessTypstWorld::new(main_source, virtual_files, fixed_date)` builds the offline world; `.typ` virtual files are parsed and `fixed_date` deterministically drives `datetime.today()`.
+   - `HarnessTypstWorld::compile() -> Result<(PagedDocument, Vec<TypstDiagnostic>), DocsError>`, `compile_pdf()`, `compile_renderable()`, and `export_pdf(&PagedDocument)` are the only packet compilation entry points.
+   - `RenderablePacket::from_document(PagedDocument)`, `.page_count()`, `.page_sizes_pt() -> &[[f32; 2]]`, `.document()`, and `.render_page_rgba(page_index, pixel_per_pt)` preserve the layout tree for thread-safe page preview. `pixel_per_pt` is clamped to `0.05..=8.0`.
+   - `RasterizedPage { page_index, width, height, rgba_premultiplied }` is tightly packed premultiplied RGBA8.
+2. **Deterministic packet data model:**
+   - `PacketDataModel { schema_version, header, stage0_intake, stage1_prior_art, sanitized_bibtex, cite_key_map, stage2_tradeoffs, stage3_feasibility, effective_criticality, decision_audit, icd_json, subsystem_specs, bom, verifications, stage5_audit, embedded_figures, figure_assets, data_notices }`.
+   - `PacketHeader` carries project/iteration identity, lineage, status, stage, parent/branch metadata, `generated_at`, and `provenance`.
+   - `Stage5IntegrationExport { overall_status, report_markdown, report_artifact_id, deterministic_checks, waivers, unwaived_failure_count, tier3_verification_count }` is authoritative: failed `Stage5CheckExport` rows and explicit `Stage5WaiverExport` rows are never removed, suppressed, or silently upgraded.
+   - `Stage5CheckExport { verification_id, check_id, status, owning_domain, measured_si_or_mm, limit_si_or_mm, unit, evidence_json, report_md }`; `Stage5WaiverExport { decision_id, stage, domain, title, rationale, reason, target_verification_id, target_artifact_id, waived_finding_ids, committed_at }`.
+   - `Decision::valid_waivers()` recognizes committed `IntegrationWaiver` records in active `Stage::IntegrationAudit` decisions; `unwaived_failure_count` counts only failed Tier 3 rows not covered by a valid waiver.
+3. **Snapshot policy and serialized headless rendering:**
+   - `SnapshotPolicy::{Skip, BestEffort, RequireSnapshots}` serializes as `skip`, `best_effort`, `require_snapshots`.
+   - `capture_snapshots(...)` runs `HeadlessRenderer::new()` and CAD/PCB rendering inside `tokio::task::spawn_blocking`, guarded by a process-wide `HEADLESS_RENDER_LOCK` mutex so the live `eframe` surface never contends with packet capture.
+   - `Skip` is GPU-free; `BestEffort` records `SnapshotNotice` rows and continues; `RequireSnapshots` fails closed when sources or snapshots are missing.
+4. **Packet compilation and Stage 6 persistence:**
+   - `compile_master_packet(store, iteration_id, &MasterPacketCompileOptions) -> Result<CompiledPacket, CompilerError>` aggregates Stages 0–5, renders the embedded template, compiles Typst, and optionally persists `ArtifactKind::TypstSource` and `ArtifactKind::PacketPdf` at `Stage::MasterPacket`.
+   - `MasterPacketCompileOptions { persist_to_store, fixed_date, snapshot_policy, include_cad_section_view, cad_snapshot_size, pcb_snapshot_size }`.
+   - `CompiledPacket { typst_source, virtual_asset_hashes, pdf_bytes, pdf_blake3, page_count, warnings, renderable, typst_source_artifact, packet_pdf_artifact }`.
+   - `recompile_packet_from_cas(store, typst_artifact) -> Result<CompiledPacket, CompilerError>` restores the exact source, virtual-asset BLAKE3 digests, and fixed timestamp, and is expected to reproduce identical PDF bytes.
+5. **Atomic exports and reproducible bundles:**
+   - `export_packet_pdf(compiled, dest)` delegates to `write_atomic`.
+   - `write_atomic(dest, bytes)` creates a sibling temp file, `flush()`es, `sync_all()`s, renames into place, and removes the temp file on any failure. No partial destination is left behind.
+   - `collect_bundle_entries(store, iteration_id)` reads CAS-backed artifacts and maps stable archive paths (`sources/cad/...`, `sources/pcb/...`, `sources/software/...`, `interchange/mechanical/...`, `interchange/pcb/...`, `interchange/software/...`, `records/solver/...`, `records/stage/...`).
+   - `export_iteration_bundle(store, iteration_id, &PacketDataModel, &CompiledPacket, dest, &BundleExportOptions) -> Result<BundleExportReport, ExportError>` builds generated packet entries (`packet/master_engineering_packet.pdf`, `.typ`, `.md`, `refs/stage1_references.bib`, `data/packet.json`, `records/icd.json`, `records/decision_ledger.json`, `records/verifications.json`, `records/stage5_integration_report.json`) plus CAS artifacts and writes the ZIP atomically.
+   - `BundleManifest` (`manifest.json`) is schema `BUNDLE_SCHEMA_VERSION = "1.0"` and lists every payload `ManifestFileEntry { archive_path, size_bytes, blake3_hex, artifact_id, stage, domain, kind }` in strict lexicographic order, excluding the manifest itself.
+   - `verify_reproducible_bundle(path)` rejects zip-slip via `validate_archive_name` plus `ZipFile::enclosed_name()`, rejects unlisted/missing/duplicate entries, enforces exact sizes and BLAKE3 digests, and returns the parsed `BundleManifest`. A one-byte mutation is an `ExportError::HashMismatch`.
+6. **Iteration comparison:**
+   - `compare_iterations(store, base_id, target_id) -> Result<IterationComparisonReport, DocsError>` combines the core `IterationDiff` with numeric deltas and bounded text diffs.
+   - `MetricDelta { metric_key, label, domain, unit, base_value, target_value, delta, delta_pct, polarity, trend, source_label }` uses `MetricPolarity::{HigherIsBetter, LowerIsBetter, Neutral}` and `DeltaTrend::{Improved, Regressed, Unchanged, ChangedNeutral}`.
+   - `ModifiedSourceDiff { logical_name, domain, kind, base_artifact_id, target_artifact_id, base_hash, target_hash, added_lines, removed_lines, hunks }`; `TextDiffHunk { base_start_line, target_start_line, lines }`; `TextDiffLine { tag, base_line_no, target_line_no, content }`; `DiffLineTag::{Equal, Insert, Delete}` with exact 1-based line numbers.
+   - `IterationComparisonReport { diff, metric_deltas, modified_sources }`. Text diffing is capped at `MAX_DIFF_BYTES = 4 MiB` per file and skips binary/NUL/non-UTF-8 blobs.
+
+### 11.3 `harness-gui` WP8 Contracts
+
+1. **Packet viewport payload and slot:**
+   - `ViewportPayload::PacketDocument(Arc<harness_docs::RenderablePacket>)` is the only payload that carries a layouted Typst document. Its manual `Debug` reports `page_count`; `ViewportPayload::byte_len()` also reports `page_count` for this variant.
+   - `PacketPreviewSlot` has slot id `"wp8.packet.typst"`, title `"Master Packet Preview"`, and supports `ViewportKind::PdfDocument`.
+   - `PacketPreviewSlot::new(egui_ctx)` starts a dedicated `wp8-packet-raster` thread fed by a bounded `sync_channel` of capacity `2`. Raster results are polled with `try_recv()` on the UI thread; stale generations/request IDs are dropped.
+   - Constants: `MAX_CACHED_PAGES = 8`, `MAX_CACHE_BYTES = 64 * 1024 * 1024` (64 MiB), `MAX_RASTER_DIM = 2560`, and `ZOOM_TIERS = [0.5, 0.75, 1.0, 1.5, 2.0, 3.0]`. The raster scale is clamped to `0.05..=8.0` and capped by `MAX_RASTER_DIM`.
+   - The texture cache is a strict LRU: it evicts by page count and byte budget, ignores any single raster larger than `MAX_CACHE_BYTES`, and fully clears on artifact switch, clear, and teardown while bumping the monotonic `generation` token. `cached_page_count()`, `cached_bytes()`, and `generation()` expose cache/telemetry state for tests.
+   - `register_wp8_slots(&mut ViewportRegistry, egui::Context) -> Result<(), ViewportError>` registers the slot; `HarnessApp::register_wp8_slots()` and `main.rs` call it.
+2. **Top-level commands and snapshots:**
+   - `UiCommand` WP8 additions:
+     - `CompileMasterPacket { iteration_id }`
+     - `ExportPacketPdf { iteration_id, dest_path }`
+     - `ExportReproducibleBundle { iteration_id, dest_path }`
+     - `CompareIterations { base_iteration_id, target_iteration_id }`
+     - `ClearIterationComparison`
+   - `AppSnapshot` WP8 additions:
+     - `packet_preview: Option<Arc<PacketPreviewSnapshot>>`
+     - `is_packet_compiling: bool`
+     - `last_export_notice: Option<Arc<str>>`
+     - `iteration_comparison: Option<Arc<IterationComparisonReport>>`
+   - `PacketPreviewSnapshot { artifact_id, blake3_hash, page_count, page_sizes_pt: Arc<[[f32; 2]]>, warnings: Arc<[String]>, is_compiling }`.
+   - All compilation, cold-start reconstruction (`recompile_packet_from_cas`), PDF/ZIP export, and `compare_iterations` work runs in the background runtime; the UI thread only sends `UiCommand`s and reads immutable snapshots.
+3. **Stage 6 Master Packet card:**
+   - `render_master_packet_card` is rendered for `Stage::MasterPacket`. It shows compile state (`packet_preview`, `is_packet_compiling`), page/warning counts, the latest Stage 6 `ArtifactKind::PacketPdf` digest, editable PDF/ZIP destinations, `Export PDF` / `Export ZIP Bundle`, the last export notice, and `Approve & Complete Iteration`.
+   - Default destinations are `<HARNESS_DATA_DIR or .harness_data>/exports/<project>_<version>.pdf` and `.zip`.
+   - Export buttons dispatch `UiCommand::ExportPacketPdf` / `UiCommand::ExportReproducibleBundle`; completion dispatches `UiCommand::ApproveAndAdvance { iteration_id, stage: Stage::MasterPacket }`.
+4. **Iteration comparison dock view:**
+   - `WorkbenchTab::IterationComparison` lives in the Center-Right zone alongside `Viewport(ViewportPaneId::PRIMARY)`, is non-closeable, and is rendered by `render_iteration_comparison(ui, &AppSnapshot, &mut UiLocalState, &RuntimeBridge)`.
+   - The Left Rail `Compare…` action pre-selects the parent iteration (or the first other iteration) as base and the clicked/active iteration as target, dispatches `UiCommand::CompareIterations`, and sets `UiLocalState::focus_iteration_comparison`.
+   - `ComparisonDiffMode::{Unified, SideBySide}` controls `flatten_diff_rows(&[TextDiffHunk], ComparisonDiffMode) -> Vec<DiffRow>`, where `DiffRow::{HunkHeader { base_start_line, target_start_line, base_lines, target_lines }, Unified(TextDiffLine), SideBySide { left: Option<TextDiffLine>, right: Option<TextDiffLine> }}`. Side-by-side rows pair adjacent deletion/insertion blocks index-by-index; unbalanced blocks leave one cell empty.
+   - `UiLocalState` comparison state: `comparison_base_iteration_id`, `comparison_target_iteration_id`, `comparison_diff_mode`, `comparison_selected_source`, `focus_iteration_comparison`. `reset_comparison_state()` clears all of them without touching unrelated dirty source buffers; `on_snapshot_updated()` invokes it whenever `active_project_id` changes.
+   - The view renders structured decision supersession, verification transitions, a metric-delta grid with `DeltaTrend` badges, and virtualized `ScrollArea::show_rows` source diffs with exact line numbers and green/red insertion/deletion tinting.

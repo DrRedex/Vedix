@@ -16,6 +16,7 @@ use crate::bridge::{
     AppSnapshot, LogEntry, LogLevel, ParametricSourceSnapshot, StageCardsSnapshot, StreamBuffers,
     TransparencyBlockId,
 };
+use crate::comparison_view::ComparisonDiffMode;
 use crate::viewport::EntityId;
 
 /// Maximum number of token deltas drained from the lock-free queue per UI frame.
@@ -221,6 +222,14 @@ pub struct UiLocalState {
 
     /// Persistent `egui_commonmark` cache (never recreated per frame).
     pub markdown_cache: CommonMarkCache,
+
+    /// Iteration comparison base/target selection and diff presentation state.
+    pub comparison_base_iteration_id: Option<IterationId>,
+    pub comparison_target_iteration_id: Option<IterationId>,
+    pub comparison_diff_mode: ComparisonDiffMode,
+    pub comparison_selected_source: usize,
+    /// Requests the comparison tab be focused after the next dock render.
+    pub focus_iteration_comparison: bool,
 }
 
 impl Default for UiLocalState {
@@ -243,6 +252,11 @@ impl Default for UiLocalState {
             log_filter: LogFilterState::default(),
             highlighted_entities: Vec::new(),
             markdown_cache: CommonMarkCache::default(),
+            comparison_base_iteration_id: None,
+            comparison_target_iteration_id: None,
+            comparison_diff_mode: ComparisonDiffMode::Unified,
+            comparison_selected_source: 0,
+            focus_iteration_comparison: false,
         }
     }
 }
@@ -299,11 +313,25 @@ impl UiLocalState {
         streams.verification_logs.clear();
     }
 
+    /// Clears iteration comparison selection without touching source buffers.
+    pub fn reset_comparison_state(&mut self) {
+        self.comparison_base_iteration_id = None;
+        self.comparison_target_iteration_id = None;
+        self.comparison_diff_mode = ComparisonDiffMode::Unified;
+        self.comparison_selected_source = 0;
+        self.focus_iteration_comparison = false;
+    }
+
     /// Reconciles local UI state when a new [`AppSnapshot`] arrives.
     pub fn on_snapshot_updated(&mut self, snapshot: &AppSnapshot) {
-        let scope_changed = self.tracked_project_id != snapshot.active_project_id
-            || self.tracked_iteration_id != snapshot.active_iteration_id;
+        let project_changed = self.tracked_project_id != snapshot.active_project_id;
+        let scope_changed =
+            project_changed || self.tracked_iteration_id != snapshot.active_iteration_id;
         let thread_changed = self.tracked_thread_id != snapshot.active_thread_id;
+
+        if project_changed {
+            self.reset_comparison_state();
+        }
 
         if scope_changed {
             self.tracked_project_id = snapshot.active_project_id;

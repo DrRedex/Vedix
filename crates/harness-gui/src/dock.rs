@@ -8,9 +8,7 @@ use egui_commonmark::CommonMarkViewer;
 use egui_dock::{DockState, NodeIndex, TabViewer};
 use harness_core::{Iteration, IterationStatus, MessageRole, Stage, ThreadStatus};
 
-use crate::bridge::{
-    AppSnapshot, LogLevel, RuntimeBridge, TransparencyBlockId, UiCommand,
-};
+use crate::bridge::{AppSnapshot, LogLevel, RuntimeBridge, TransparencyBlockId, UiCommand};
 use crate::state::UiLocalState;
 use crate::viewport::{ViewportEvent, ViewportFrameContext, ViewportPaneId, ViewportRegistry};
 
@@ -25,6 +23,8 @@ pub enum WorkbenchTab {
     ActiveThread,
     /// Center-Right: modular WP4 viewport host (`wgpu` 3D/2D/PDF).
     Viewport(ViewportPaneId),
+    /// Center-Right: structured `v1.0` vs. `v1.1` iteration comparison view.
+    IterationComparison,
     /// Bottom Dock (a): editable parametric source code editor + `Recompile & Re-verify`.
     ParametricSource,
     /// Bottom Dock (b): live streaming verification/solver logs with filter/search.
@@ -41,6 +41,7 @@ impl WorkbenchTab {
             Self::ActiveThread => "Active Thread".to_owned(),
             Self::Viewport(ViewportPaneId::PRIMARY) => viewport_title.to_owned(),
             Self::Viewport(id) => format!("{viewport_title} #{}", id.0),
+            Self::IterationComparison => "Iteration Comparison".to_owned(),
             Self::ParametricSource => "Parametric Source".to_owned(),
             Self::VerificationLogs => "Verification Logs".to_owned(),
             Self::Telemetry => "Telemetry".to_owned(),
@@ -73,7 +74,10 @@ pub fn default_dock_state() -> DockState<WorkbenchTab> {
     let [_center_left, _center_right] = surface.split_right(
         center_node,
         0.46,
-        vec![WorkbenchTab::Viewport(ViewportPaneId::PRIMARY)],
+        vec![
+            WorkbenchTab::Viewport(ViewportPaneId::PRIMARY),
+            WorkbenchTab::IterationComparison,
+        ],
     );
 
     dock
@@ -105,6 +109,7 @@ impl TabViewer for HarnessTabViewer<'_> {
             WorkbenchTab::Navigator => self.render_left_rail(ui),
             WorkbenchTab::ActiveThread => self.render_active_thread(ui),
             WorkbenchTab::Viewport(_pane_id) => self.render_viewport_host(ui),
+            WorkbenchTab::IterationComparison => self.render_iteration_comparison(ui),
             WorkbenchTab::ParametricSource => self.render_parametric_source(ui),
             WorkbenchTab::VerificationLogs => self.render_verification_logs(ui),
             WorkbenchTab::Telemetry => self.render_telemetry(ui),
@@ -176,6 +181,14 @@ impl HarnessTabViewer<'_> {
     fn render_iteration_node(&mut self, ui: &mut Ui, iter: &Iteration, depth: usize) {
         let is_active = self.snapshot.active_iteration_id == Some(iter.id);
         let (badge_text, badge_color) = iteration_status_badge(iter.status);
+        // Preselect the parent when present, otherwise the first sibling/other iteration.
+        let comparison_base = iter.parent_iteration_id.or_else(|| {
+            self.snapshot
+                .iterations
+                .iter()
+                .find(|other| other.id != iter.id)
+                .map(|other| other.id)
+        });
 
         ui.horizontal(|ui| {
             if depth > 0 {
@@ -192,6 +205,25 @@ impl HarnessTabViewer<'_> {
                     .small()
                     .weak(),
             );
+            if ui
+                .add_enabled(
+                    comparison_base.is_some(),
+                    egui::Button::new("Compare…").small(),
+                )
+                .on_hover_text("Compare this iteration against its parent or first other iteration")
+                .clicked()
+            {
+                if let Some(base) = comparison_base {
+                    self.local.comparison_base_iteration_id = Some(base);
+                    self.local.comparison_target_iteration_id = Some(iter.id);
+                    self.local.comparison_selected_source = 0;
+                    self.local.focus_iteration_comparison = true;
+                    self.bridge.send(UiCommand::CompareIterations {
+                        base_iteration_id: base,
+                        target_iteration_id: iter.id,
+                    });
+                }
+            }
         });
 
         for child in self
@@ -204,8 +236,19 @@ impl HarnessTabViewer<'_> {
         }
     }
 
+    fn render_iteration_comparison(&mut self, ui: &mut Ui) {
+        let snapshot = self.snapshot;
+        let bridge = self.bridge;
+        crate::comparison_view::render_iteration_comparison(ui, snapshot, self.local, bridge);
+    }
+
     fn render_stage_and_thread_tree(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("STAGES 0–6 & THREADS").small().strong().weak());
+        ui.label(
+            RichText::new("STAGES 0–6 & THREADS")
+                .small()
+                .strong()
+                .weak(),
+        );
 
         let current_iter_stage = self
             .snapshot
@@ -245,11 +288,8 @@ impl HarnessTabViewer<'_> {
                             ThreadStatus::Approved => "✓",
                             ThreadStatus::Archived => "○",
                         };
-                        let label = format!(
-                            "{status_dot} [{}] {}",
-                            thread.domain.as_str(),
-                            thread.title
-                        );
+                        let label =
+                            format!("{status_dot} [{}] {}", thread.domain.as_str(), thread.title);
                         if ui.selectable_label(active, label).clicked() {
                             self.bridge.send(UiCommand::SelectThread(thread.id));
                         }
@@ -309,7 +349,9 @@ impl HarnessTabViewer<'_> {
             egui::Frame::group(ui.style())
                 .fill(Color32::from_rgba_unmultiplied(180, 60, 40, 40))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(banner.as_ref()).color(Color32::from_rgb(255, 160, 140)));
+                    ui.label(
+                        RichText::new(banner.as_ref()).color(Color32::from_rgb(255, 160, 140)),
+                    );
                 });
         }
 
@@ -335,12 +377,9 @@ impl HarnessTabViewer<'_> {
                 ui.horizontal(|ui| {
                     ui.strong(&thread_snap.thread.title);
                     ui.label(
-                        RichText::new(format!(
-                            "({})",
-                            thread_snap.thread.stage.title()
-                        ))
-                        .small()
-                        .weak(),
+                        RichText::new(format!("({})", thread_snap.thread.stage.title()))
+                            .small()
+                            .weak(),
                     );
                 });
                 ui.separator();
@@ -360,13 +399,18 @@ impl HarnessTabViewer<'_> {
                             if let Some(model) = &msg.model_id {
                                 ui.label(RichText::new(model).small().monospace().weak());
                             }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(msg.created_at.format("%H:%M:%S").to_string())
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            msg.created_at.format("%H:%M:%S").to_string(),
+                                        )
                                         .small()
                                         .weak(),
-                                );
-                            });
+                                    );
+                                },
+                            );
                         });
 
                         CommonMarkViewer::new().show(
@@ -377,7 +421,13 @@ impl HarnessTabViewer<'_> {
 
                         // Collapsible inline Transparency Blocks (power-user transparent by default).
                         for header in msg_view.transparency_blocks.iter() {
-                            self.render_transparency_block(ui, header.id, &header.title, header.kind.label(), header.byte_len);
+                            self.render_transparency_block(
+                                ui,
+                                header.id,
+                                &header.title,
+                                header.kind.label(),
+                                header.byte_len,
+                            );
                         }
                     });
                     ui.add_space(4.0);
@@ -462,7 +512,11 @@ impl HarnessTabViewer<'_> {
                             .desired_rows(4),
                     );
                 } else {
-                    ui.label(RichText::new("Loading raw payload off-thread...").italics().weak());
+                    ui.label(
+                        RichText::new("Loading raw payload off-thread...")
+                            .italics()
+                            .weak(),
+                    );
                 }
             });
         }
@@ -637,13 +691,15 @@ impl HarnessTabViewer<'_> {
             return;
         };
 
-        let buf = self.local.source_buffers.entry(src.artifact_id).or_insert_with(|| {
-            crate::state::SourceEditorBuffer {
+        let buf = self
+            .local
+            .source_buffers
+            .entry(src.artifact_id)
+            .or_insert_with(|| crate::state::SourceEditorBuffer {
                 text: src.content.to_string(),
                 dirty: false,
                 base_hash: src.blake3_hash.as_str().to_owned(),
-            }
-        });
+            });
 
         ui.horizontal(|ui| {
             ui.strong(&src.logical_name);
@@ -809,9 +865,11 @@ impl HarnessTabViewer<'_> {
         ui.label(RichText::new("MCP SERVER HEALTH").small().strong().weak());
         if tel.mcp_servers.is_empty() {
             ui.label(
-                RichText::new("No MCP servers connected yet (WP3 harness-mcp integration pending).")
-                    .italics()
-                    .weak(),
+                RichText::new(
+                    "No MCP servers connected yet (WP3 harness-mcp integration pending).",
+                )
+                .italics()
+                .weak(),
             );
         } else {
             for srv in tel.mcp_servers.iter() {

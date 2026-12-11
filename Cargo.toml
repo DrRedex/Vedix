@@ -28,6 +28,7 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 # Internal workspace crates
 harness-core = { path = "crates/harness-core" }
+harness-docs = { path = "crates/harness-docs" }
 harness-llm = { path = "crates/harness-llm" }
 harness-mcp = { path = "crates/harness-mcp" }
 harness-render = { path = "crates/harness-render" }

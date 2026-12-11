@@ -27,6 +27,7 @@ egui = "0.30"
 egui_commonmark = "0.19"
 egui_dock = "0.15"
 harness-core = { workspace = true }
+harness-docs = { workspace = true }
 harness-llm = { workspace = true }
 harness-mcp = { workspace = true }
 harness-render = { workspace = true }

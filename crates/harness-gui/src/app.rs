@@ -18,6 +18,7 @@ pub struct HarnessApp {
     local: UiLocalState,
     viewports: ViewportRegistry,
     wgpu_render_state: Option<eframe::egui_wgpu::RenderState>,
+    egui_ctx: egui::Context,
 }
 
 impl HarnessApp {
@@ -35,7 +36,8 @@ impl HarnessApp {
         store_config: StoreConfig,
         ports: OrchestrationPorts,
     ) -> Self {
-        let bridge = RuntimeBridge::spawn_with_orchestrator(store_config, ports, cc.egui_ctx.clone());
+        let bridge =
+            RuntimeBridge::spawn_with_orchestrator(store_config, ports, cc.egui_ctx.clone());
         Self::from_bridge(cc, bridge)
     }
 
@@ -54,6 +56,7 @@ impl HarnessApp {
             local: UiLocalState::default(),
             viewports,
             wgpu_render_state,
+            egui_ctx: cc.egui_ctx.clone(),
         }
     }
 
@@ -71,6 +74,11 @@ impl HarnessApp {
         self.register_viewport_slot(Box::new(crate::wp4_slots::Cad3dViewportSlot::new()))?;
         self.register_viewport_slot(Box::new(crate::wp4_slots::Drawing2dViewportSlot::new()))?;
         Ok(())
+    }
+
+    /// Registers the WP8 Master Packet preview viewport.
+    pub fn register_wp8_slots(&mut self) -> Result<(), ViewportError> {
+        crate::wp8_packet_slot::register_wp8_slots(&mut self.viewports, self.egui_ctx.clone())
     }
 }
 

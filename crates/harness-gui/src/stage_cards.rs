@@ -6,8 +6,8 @@
 
 use egui::{Color32, RichText, TextEdit, Ui};
 use harness_core::{
-    CriticalityOverride, FeasibilityVerdict, PriorArtDisposition, PriorArtSelection, Stage,
-    Stage0GateApproval, Stage0IntakeOutput, Stage1GateApproval, Stage1PriorArtOutput,
+    ArtifactKind, CriticalityOverride, FeasibilityVerdict, PriorArtDisposition, PriorArtSelection,
+    Stage, Stage0GateApproval, Stage0IntakeOutput, Stage1GateApproval, Stage1PriorArtOutput,
     Stage2GateApproval, Stage2TradeoffsOutput, Stage3FeasibilityOutput, Stage3GateApproval,
     StageFsm, StageGateApproval, TaskCriticalityTier, TransitionOutcome,
 };
@@ -23,7 +23,14 @@ pub fn render_stage_approval_card(
     bridge: &RuntimeBridge,
 ) {
     let stage = snapshot.selected_stage;
-    if stage > Stage::Feasibility {
+    if !matches!(
+        stage,
+        Stage::Intake
+            | Stage::PriorArt
+            | Stage::Modifications
+            | Stage::Feasibility
+            | Stage::MasterPacket
+    ) {
         return;
     }
 
@@ -52,7 +59,7 @@ pub fn render_stage_approval_card(
                             .color(Color32::from_rgb(250, 195, 95)),
                     );
                 }
-                if snapshot.orchestrator_configured {
+                if snapshot.orchestrator_configured && stage <= Stage::Feasibility {
                     let run_label = if snapshot.is_stage_running {
                         "Running Stage Pipeline..."
                     } else {
@@ -79,7 +86,7 @@ pub fn render_stage_approval_card(
                 }
             });
 
-            if requires_branch {
+            if requires_branch && stage <= Stage::Feasibility {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("New branch tag:").small().weak());
                     ui.add(
@@ -95,59 +102,34 @@ pub fn render_stage_approval_card(
             match stage {
                 Stage::Intake => {
                     if let Some(output) = &snapshot.stage_cards.stage0_intake {
-                        render_stage0_card(
-                            ui,
-                            iter_id,
-                            output,
-                            drafts,
-                            requires_branch,
-                            bridge,
-                        );
+                        render_stage0_card(ui, iter_id, output, drafts, requires_branch, bridge);
                     } else {
                         render_empty_stage_prompt(ui, stage, drafts);
                     }
                 }
                 Stage::PriorArt => {
                     if let Some(output) = &snapshot.stage_cards.stage1_prior_art {
-                        render_stage1_card(
-                            ui,
-                            iter_id,
-                            output,
-                            drafts,
-                            requires_branch,
-                            bridge,
-                        );
+                        render_stage1_card(ui, iter_id, output, drafts, requires_branch, bridge);
                     } else {
                         render_empty_stage_prompt(ui, stage, drafts);
                     }
                 }
                 Stage::Modifications => {
                     if let Some(output) = &snapshot.stage_cards.stage2_tradeoffs {
-                        render_stage2_card(
-                            ui,
-                            iter_id,
-                            output,
-                            drafts,
-                            requires_branch,
-                            bridge,
-                        );
+                        render_stage2_card(ui, iter_id, output, drafts, requires_branch, bridge);
                     } else {
                         render_empty_stage_prompt(ui, stage, drafts);
                     }
                 }
                 Stage::Feasibility => {
                     if let Some(output) = &snapshot.stage_cards.stage3_feasibility {
-                        render_stage3_card(
-                            ui,
-                            iter_id,
-                            output,
-                            drafts,
-                            requires_branch,
-                            bridge,
-                        );
+                        render_stage3_card(ui, iter_id, output, drafts, requires_branch, bridge);
                     } else {
                         render_empty_stage_prompt(ui, stage, drafts);
                     }
+                }
+                Stage::MasterPacket => {
+                    render_master_packet_card(ui, iter_id, snapshot, bridge);
                 }
                 _ => {}
             }
@@ -156,7 +138,11 @@ pub fn render_stage_approval_card(
 
 fn render_empty_stage_prompt(ui: &mut Ui, stage: Stage, drafts: &mut StageCardDraftState) {
     if stage == Stage::Intake {
-        ui.label(RichText::new("Raw Engineering Idea Brief:").small().strong());
+        ui.label(
+            RichText::new("Raw Engineering Idea Brief:")
+                .small()
+                .strong(),
+        );
         ui.add(
             TextEdit::multiline(&mut drafts.stage0_idea_input)
                 .desired_rows(3)
@@ -187,7 +173,11 @@ fn render_stage0_card(
     ui.label(&output.problem_statement);
     ui.add_space(4.0);
 
-    ui.label(RichText::new("Functional Requirements (check to lock into Ledger):").small().strong());
+    ui.label(
+        RichText::new("Functional Requirements (check to lock into Ledger):")
+            .small()
+            .strong(),
+    );
     for req in &output.functional_requirements {
         let mut checked = drafts.stage0_locked_reqs.contains(&req.id);
         let label = format!("{} [{:?}] {}", req.id, req.priority, req.title);
@@ -290,7 +280,12 @@ fn render_stage1_card(
             .or_insert(row.recommendation);
         ui.horizontal_wrapped(|ui| {
             ui.strong(&row.name);
-            ui.label(RichText::new(format!("[@{}]", row.cite_key)).small().monospace().weak());
+            ui.label(
+                RichText::new(format!("[@{}]", row.cite_key))
+                    .small()
+                    .monospace()
+                    .weak(),
+            );
             egui::ComboBox::from_id_salt(format!("s1_disp_{}", row.cite_key))
                 .selected_text(current.label())
                 .show_ui(ui, |ui| {
@@ -399,7 +394,10 @@ fn render_stage2_card(
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .radio(is_selected, format!("{} — {}", concept.concept_id, concept.name))
+                    .radio(
+                        is_selected,
+                        format!("{} — {}", concept.concept_id, concept.name),
+                    )
                     .clicked()
                 {
                     drafts.stage2_selected_concept_id = concept.concept_id.clone();
@@ -634,7 +632,9 @@ fn render_stage3_card(
                         .get(&entry.task_id)
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "User override via Stage 3 Criticality Matrix card".to_owned());
+                        .unwrap_or_else(|| {
+                            "User override via Stage 3 Criticality Matrix card".to_owned()
+                        });
                     Some(CriticalityOverride {
                         task_id: entry.task_id.clone(),
                         original_tier: entry.assigned_tier,
@@ -666,6 +666,241 @@ fn render_stage3_card(
             }),
             branch_version_tag: non_empty_tag(&drafts.upstream_branch_tag),
         });
+    }
+}
+
+fn render_master_packet_card(
+    ui: &mut Ui,
+    iter_id: harness_core::IterationId,
+    snapshot: &AppSnapshot,
+    bridge: &RuntimeBridge,
+) {
+    let pdf_artifact = snapshot.artifacts.iter().rev().find(|artifact| {
+        artifact.stage == Stage::MasterPacket && artifact.kind == ArtifactKind::PacketPdf
+    });
+    let is_compiling = snapshot.is_packet_compiling;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("Master Engineering Packet");
+        if is_compiling {
+            ui.label(
+                RichText::new("Compiling packet...")
+                    .small()
+                    .color(Color32::from_rgb(245, 195, 95)),
+            );
+        } else if let Some(preview) = &snapshot.packet_preview {
+            ui.label(
+                RichText::new(format!(
+                    "{} page(s), {} warning(s)",
+                    preview.page_count,
+                    preview.warnings.len()
+                ))
+                .small()
+                .color(Color32::from_rgb(120, 220, 140)),
+            );
+        } else {
+            ui.label(
+                RichText::new("No packet compiled yet")
+                    .small()
+                    .color(Color32::from_rgb(245, 185, 95)),
+            );
+        }
+    });
+
+    if let Some(preview) = &snapshot.packet_preview {
+        for warning in preview.warnings.iter().take(3) {
+            ui.label(
+                RichText::new(format!("Warning: {warning}"))
+                    .small()
+                    .color(Color32::from_rgb(245, 185, 95)),
+            );
+        }
+        if preview.warnings.len() > 3 {
+            ui.label(
+                RichText::new(format!(
+                    "... and {} more warning(s)",
+                    preview.warnings.len() - 3
+                ))
+                .small()
+                .weak(),
+            );
+        }
+    }
+    if let Some(artifact) = pdf_artifact {
+        let hash = artifact.blake3_hash.as_str();
+        ui.label(
+            RichText::new(format!("Persisted PDF: {}…", &hash[..12.min(hash.len())]))
+                .small()
+                .monospace()
+                .weak(),
+        );
+    }
+
+    ui.add_space(4.0);
+    if ui
+        .add_enabled(
+            !is_compiling,
+            egui::Button::new(if is_compiling {
+                "Compiling..."
+            } else {
+                "Compile Master Packet"
+            }),
+        )
+        .clicked()
+    {
+        bridge.send(UiCommand::CompileMasterPacket {
+            iteration_id: iter_id,
+        });
+    }
+
+    let pdf_default = default_export_path(snapshot, iter_id, "pdf");
+    let zip_default = default_export_path(snapshot, iter_id, "zip");
+    let pdf_key = egui::Id::new(("wp8_packet_pdf_path", iter_id));
+    let zip_key = egui::Id::new(("wp8_packet_zip_path", iter_id));
+
+    ui.add_space(3.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("PDF destination").small().weak());
+        let pdf_path = persistent_path(ui, pdf_key, pdf_default.clone());
+        if ui
+            .add_enabled(
+                pdf_artifact.is_some() && !is_compiling,
+                egui::Button::new("Export PDF"),
+            )
+            .clicked()
+        {
+            let dest = if pdf_path.trim().is_empty() {
+                pdf_default.clone()
+            } else {
+                with_extension(&pdf_path, "pdf")
+            };
+            bridge.send(UiCommand::ExportPacketPdf {
+                iteration_id: iter_id,
+                dest_path: dest,
+            });
+        }
+    });
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("ZIP destination").small().weak());
+        let zip_path = persistent_path(ui, zip_key, zip_default.clone());
+        if ui
+            .add_enabled(
+                pdf_artifact.is_some() && !is_compiling,
+                egui::Button::new("Export ZIP Bundle"),
+            )
+            .clicked()
+        {
+            let dest = if zip_path.trim().is_empty() {
+                zip_default
+            } else {
+                with_extension(&zip_path, "zip")
+            };
+            bridge.send(UiCommand::ExportReproducibleBundle {
+                iteration_id: iter_id,
+                dest_path: dest,
+            });
+        }
+    });
+
+    if let Some(notice) = &snapshot.last_export_notice {
+        ui.label(RichText::new(notice.as_ref()).small().weak());
+    }
+
+    ui.separator();
+    let can_complete = pdf_artifact.is_some()
+        && !is_compiling
+        && snapshot.stage_gate.stage == Stage::MasterPacket
+        && snapshot.stage_gate.iteration_status.is_mutable();
+    if ui
+        .add_enabled(
+            can_complete,
+            egui::Button::new("Approve & Complete Iteration"),
+        )
+        .clicked()
+    {
+        bridge.send(UiCommand::ApproveAndAdvance {
+            iteration_id: iter_id,
+            stage: Stage::MasterPacket,
+        });
+    }
+    if pdf_artifact.is_none() {
+        ui.label(
+            RichText::new("Compile the master packet before completing Stage 6.")
+                .small()
+                .color(Color32::from_rgb(245, 185, 95)),
+        );
+    }
+}
+
+fn persistent_path(ui: &mut Ui, key: egui::Id, default: std::path::PathBuf) -> String {
+    let mut value = ui
+        .data_mut(|data| data.get_temp::<String>(key))
+        .unwrap_or_else(|| default.to_string_lossy().into_owned());
+    let edit = ui.add(
+        TextEdit::singleline(&mut value)
+            .desired_width(ui.available_width().max(220.0))
+            .hint_text("Export destination"),
+    );
+    if edit.changed() {
+        ui.data_mut(|data| data.insert_temp(key, value.clone()));
+    }
+    value
+}
+
+fn with_extension(path: &str, extension: &str) -> std::path::PathBuf {
+    let mut path = std::path::PathBuf::from(path.trim());
+    if path.extension().is_none() {
+        path.set_extension(extension);
+    }
+    path
+}
+
+fn default_export_path(
+    snapshot: &AppSnapshot,
+    iteration_id: harness_core::IterationId,
+    extension: &str,
+) -> std::path::PathBuf {
+    let data_dir = std::env::var_os("HARNESS_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(".harness_data"));
+    let project_name = snapshot
+        .active_project_id
+        .and_then(|project_id| {
+            snapshot
+                .projects
+                .iter()
+                .find(|project| project.id == project_id)
+        })
+        .map_or("project", |project| project.name.as_str());
+    let version_tag = snapshot
+        .iterations
+        .iter()
+        .find(|iteration| iteration.id == iteration_id)
+        .map_or("v1.0", |iteration| iteration.version_tag.as_str());
+    data_dir.join("exports").join(format!(
+        "{}_{}.{}",
+        sanitize_component(project_name),
+        sanitize_component(version_tag),
+        extension
+    ))
+}
+
+fn sanitize_component(value: &str) -> String {
+    let sanitized: String = value
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "project".to_owned()
+    } else {
+        sanitized
     }
 }
 
