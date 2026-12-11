@@ -6,6 +6,7 @@
 //! and is fully invalidated on artifact switches/clear/teardown.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -133,9 +134,10 @@ pub struct PacketPreviewSlot {
     pending: Option<(u64, CacheKey)>,
     generation: u64,
     next_request_id: u64,
-    request_tx: SyncSender<RasterRequest>,
+    request_tx: Option<SyncSender<RasterRequest>>,
     result_rx: Receiver<RasterResult>,
     worker: Option<JoinHandle<()>>,
+    worker_stop: Arc<AtomicBool>,
     error: Option<String>,
 }
 
@@ -145,14 +147,23 @@ impl PacketPreviewSlot {
     pub fn new(egui_ctx: egui::Context) -> Self {
         let (request_tx, request_rx) = mpsc::sync_channel::<RasterRequest>(2);
         let (result_tx, result_rx) = mpsc::channel::<RasterResult>();
+        let worker_stop = Arc::new(AtomicBool::new(false));
+        let worker_stop_bg = Arc::clone(&worker_stop);
         let worker = std::thread::Builder::new()
             .name("wp8-packet-raster".to_owned())
             .spawn(move || {
                 while let Ok(request) = request_rx.recv() {
+                    // Drain any stop signal before starting expensive Typst layout/raster work.
+                    if worker_stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
                     let result = request
                         .document
                         .render_page_rgba(request.page_index, request.pixel_per_pt)
                         .map_err(|error| error.to_string());
+                    if worker_stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
                     if result_tx
                         .send(RasterResult {
                             generation: request.generation,
@@ -180,9 +191,10 @@ impl PacketPreviewSlot {
             pending: None,
             generation: 0,
             next_request_id: 1,
-            request_tx,
+            request_tx: Some(request_tx),
             result_rx,
             worker,
+            worker_stop,
             error: None,
         }
     }
@@ -295,7 +307,11 @@ impl PacketPreviewSlot {
             zoom_index: self.zoom_index,
             pixel_per_pt,
         };
-        if self.request_tx.try_send(request).is_ok() {
+        if self
+            .request_tx
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(request).is_ok())
+        {
             self.pending = Some((request_id, key));
         }
     }
@@ -492,8 +508,14 @@ impl Drop for PacketPreviewSlot {
     fn drop(&mut self) {
         self.clear_cache();
         self.document = None;
+        // Signal the worker to stop, then drop the request sender FIRST so a worker blocked in
+        // `recv()` wakes up immediately instead of waiting for the `JoinHandle` to be dropped.
+        self.worker_stop.store(true, Ordering::Release);
+        self.request_tx.take();
         if let Some(worker) = self.worker.take() {
-            drop(worker);
+            // Joining is safe here: the sender is already dropped, and the stop flag prevents
+            // any queued raster request from starting new work.
+            let _ = worker.join();
         }
     }
 }

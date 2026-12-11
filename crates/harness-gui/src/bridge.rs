@@ -11,9 +11,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use crossbeam_queue::ArrayQueue;
@@ -372,6 +373,9 @@ pub enum UiCommand {
         target_iteration_id: IterationId,
     },
     ClearIterationComparison,
+
+    /// Requests a graceful, bounded backend shutdown (MCP process trees + Tokio runtime).
+    Shutdown,
 }
 
 /// Precomputed Stage Gate Bar state derived off-thread using [`StageFsm::validate_advance`].
@@ -694,7 +698,9 @@ pub struct RuntimeBridge {
     cmd_tx: Option<mpsc::Sender<UiCommand>>,
     snapshot_rx: watch::Receiver<Arc<AppSnapshot>>,
     streams: Arc<StreamBuffers>,
-    _runtime_thread: Option<JoinHandle<()>>,
+    root_cancel: CancellationToken,
+    runtime_thread: Mutex<Option<JoinHandle<()>>>,
+    shutdown_requested: AtomicBool,
 }
 
 impl RuntimeBridge {
@@ -725,6 +731,8 @@ impl RuntimeBridge {
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
         let streams = Arc::new(StreamBuffers::default());
         let streams_bg = Arc::clone(&streams);
+        let root_cancel = CancellationToken::new();
+        let root_cancel_bg = root_cancel.clone();
 
         let thread_handle = std::thread::Builder::new()
             .name("harness-tokio-rt".to_owned())
@@ -754,9 +762,14 @@ impl RuntimeBridge {
                         snapshot_tx,
                         streams_bg,
                         egui_ctx,
+                        root_cancel_bg,
                     )
                     .await;
                 });
+
+                // `shutdown_timeout` is bounded, unlike `Runtime::drop`, so stray
+                // `spawn_blocking` work (SQLite, subprocess reaping) cannot hang process exit.
+                rt.shutdown_timeout(Duration::from_secs(1));
             })
             .ok();
 
@@ -764,7 +777,9 @@ impl RuntimeBridge {
             cmd_tx: Some(cmd_tx),
             snapshot_rx,
             streams,
-            _runtime_thread: thread_handle,
+            root_cancel,
+            runtime_thread: Mutex::new(thread_handle),
+            shutdown_requested: AtomicBool::new(false),
         }
     }
 
@@ -808,12 +823,44 @@ impl RuntimeBridge {
     pub fn streams(&self) -> &Arc<StreamBuffers> {
         &self.streams
     }
+
+    /// Non-blocking shutdown signal: cancels the root token, asks `run_backend_loop` to exit,
+    /// and is safe to call repeatedly from the UI thread or `Drop`.
+    pub fn request_shutdown(&self) {
+        if self.shutdown_requested.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.root_cancel.cancel();
+        self.send(UiCommand::Shutdown);
+    }
+
+    /// Idempotent, bounded shutdown that signals the backend and joins the `harness-tokio-rt`
+    /// thread once it finishes. The wait is capped so a wedged backend can never hang process exit.
+    pub fn shutdown(&self) {
+        self.request_shutdown();
+
+        let Some(handle) = self.runtime_thread.lock().take() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !handle.is_finished() {
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    "harness-tokio-rt did not stop within 3s; detaching runtime thread"
+                );
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if handle.join().is_err() {
+            tracing::warn!("harness-tokio-rt panicked during shutdown");
+        }
+    }
 }
 
 impl Drop for RuntimeBridge {
     fn drop(&mut self) {
-        // Closing the command channel signals `run_backend_loop` to terminate cleanly.
-        self.cmd_tx.take();
+        self.shutdown();
     }
 }
 
@@ -860,6 +907,7 @@ async fn run_backend_loop(
     snapshot_tx: watch::Sender<Arc<AppSnapshot>>,
     streams: Arc<StreamBuffers>,
     egui_ctx: egui::Context,
+    root_cancel: CancellationToken,
 ) {
     streams.verification_logs.push(
         LogLevel::Info,
@@ -988,30 +1036,58 @@ async fn run_backend_loop(
 
     loop {
         tokio::select! {
+            _ = root_cancel.cancelled() => break,
             maybe_cmd = cmd_rx.recv() => {
                 let Some(first_cmd) = maybe_cmd else {
                     break;
                 };
-                let mut dirty = handle_command(
-                    &mut state,
-                    first_cmd,
-                    &stage_done_tx,
-                    &packet_done_tx,
-                    &streams,
-                    &egui_ctx,
-                ).await;
-                // Coalesce burst commands before rebuilding and publishing AppSnapshot.
-                while let Ok(next_cmd) = cmd_rx.try_recv() {
-                    if handle_command(
+                if matches!(first_cmd, UiCommand::Shutdown) {
+                    break;
+                }
+                let dirty = tokio::select! {
+                    _ = root_cancel.cancelled() => None,
+                    dirty = handle_command(
                         &mut state,
-                        next_cmd,
+                        first_cmd,
                         &stage_done_tx,
                         &packet_done_tx,
                         &streams,
                         &egui_ctx,
-                    ).await {
+                        &root_cancel,
+                    ) => Some(dirty),
+                };
+                let Some(mut dirty) = dirty else {
+                    break;
+                };
+                let mut shutdown_requested = false;
+                // Coalesce burst commands before rebuilding and publishing AppSnapshot.
+                while let Ok(next_cmd) = cmd_rx.try_recv() {
+                    if matches!(next_cmd, UiCommand::Shutdown) {
+                        shutdown_requested = true;
+                        break;
+                    }
+                    let next_dirty = tokio::select! {
+                        _ = root_cancel.cancelled() => None,
+                        dirty = handle_command(
+                            &mut state,
+                            next_cmd,
+                            &stage_done_tx,
+                            &packet_done_tx,
+                            &streams,
+                            &egui_ctx,
+                            &root_cancel,
+                        ) => Some(dirty),
+                    };
+                    let Some(next_dirty) = next_dirty else {
+                        shutdown_requested = true;
+                        break;
+                    };
+                    if next_dirty {
                         dirty = true;
                     }
+                }
+                if shutdown_requested {
+                    break;
                 }
                 if dirty {
                     publish_snapshot(&mut state, &snapshot_tx, &streams, &egui_ctx).await;
@@ -1070,9 +1146,17 @@ async fn run_backend_loop(
         cancel.cancel();
     }
     if let Some(host) = state.mcp_host.take() {
-        let _ = host.shutdown_all().await;
+        match tokio::time::timeout(Duration::from_secs(2), host.shutdown_all()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "MCP shutdown completed with errors");
+            }
+            Err(_) => {
+                tracing::warn!("MCP shutdown timed out after 2s");
+            }
+        }
     }
-    state.store.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), state.store.close()).await;
 }
 
 /// Ensures at least one project, root iteration, and Stage 0 thread exist so the workbench opens
@@ -1207,6 +1291,7 @@ async fn handle_command(
     packet_done_tx: &mpsc::Sender<Result<PacketCompileOutcome, String>>,
     streams: &StreamBuffers,
     egui_ctx: &egui::Context,
+    root_cancel: &CancellationToken,
 ) -> bool {
     let had_banner = state.status_banner.take().is_some();
 
@@ -1426,7 +1511,7 @@ async fn handle_command(
                 }
             };
 
-            let cancel = CancellationToken::new();
+            let cancel = root_cancel.child_token();
             state.active_cancel = Some(cancel.clone());
             state.is_stage_running = true;
 
@@ -2248,6 +2333,7 @@ async fn handle_command(
             );
             true
         }
+        UiCommand::Shutdown => false,
     }
 }
 

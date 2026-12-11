@@ -34,6 +34,55 @@ pub struct SourceEditorBuffer {
     pub base_hash: String,
 }
 
+/// Result of processing a native window close request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseRequestOutcome {
+    /// No confirmation is needed; let the window close.
+    Proceed,
+    /// The close was cancelled and the confirmation modal should be shown.
+    CancelAndConfirm,
+}
+
+/// Testable state for the native close confirmation modal.
+///
+/// `confirm_open` controls whether the modal is visible, while `allow_close` latches the user's
+/// explicit **Quit** decision so a subsequent close request is never cancelled again.
+#[derive(Debug, Clone, Default)]
+pub struct CloseConfirmState {
+    pub confirm_open: bool,
+    pub allow_close: bool,
+}
+
+impl CloseConfirmState {
+    /// Returns `true` while the confirmation modal should be rendered.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.confirm_open
+    }
+
+    /// Handles a viewport close request, opening the modal and cancelling the close unless the
+    /// user already confirmed quitting. Repeated requests while open stay idempotent.
+    #[must_use]
+    pub fn on_close_requested(&mut self) -> CloseRequestOutcome {
+        if self.allow_close {
+            return CloseRequestOutcome::Proceed;
+        }
+        self.confirm_open = true;
+        CloseRequestOutcome::CancelAndConfirm
+    }
+
+    /// Dismisses the modal and keeps the application running.
+    pub fn cancel(&mut self) {
+        self.confirm_open = false;
+    }
+
+    /// Accepts the quit decision and allows the next close request to proceed.
+    pub fn confirm_quit(&mut self) {
+        self.confirm_open = false;
+        self.allow_close = true;
+    }
+}
+
 /// Active log level filters for the Bottom Dock Verification/Solver Logs tab.
 #[derive(Debug, Clone)]
 pub struct LogFilterState {
@@ -230,6 +279,9 @@ pub struct UiLocalState {
     pub comparison_selected_source: usize,
     /// Requests the comparison tab be focused after the next dock render.
     pub focus_iteration_comparison: bool,
+
+    /// Native window close confirmation modal state.
+    pub close_confirm: CloseConfirmState,
 }
 
 impl Default for UiLocalState {
@@ -257,6 +309,7 @@ impl Default for UiLocalState {
             comparison_diff_mode: ComparisonDiffMode::Unified,
             comparison_selected_source: 0,
             focus_iteration_comparison: false,
+            close_confirm: CloseConfirmState::default(),
         }
     }
 }
@@ -320,6 +373,45 @@ impl UiLocalState {
         self.comparison_diff_mode = ComparisonDiffMode::Unified;
         self.comparison_selected_source = 0;
         self.focus_iteration_comparison = false;
+    }
+
+    /// Number of parametric source buffers with unsaved edits.
+    #[must_use]
+    pub fn dirty_source_count(&self) -> usize {
+        self.source_buffers.values().filter(|buf| buf.dirty).count()
+    }
+
+    /// Builds the dynamic warning list shown in the native close confirmation modal.
+    #[must_use]
+    pub fn close_warnings(&self, snapshot: &AppSnapshot) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let dirty = self.dirty_source_count();
+        if dirty > 0 {
+            warnings.push(format!(
+                "{dirty} unsaved parametric source edit(s) will be lost."
+            ));
+        }
+        if snapshot.is_packet_compiling {
+            warnings.push("A Master Engineering Packet compilation is still running.".to_owned());
+        }
+        if snapshot
+            .active_thread
+            .as_ref()
+            .is_some_and(|thread| thread.is_generating)
+        {
+            warnings.push("An LLM response is still streaming.".to_owned());
+        }
+        if snapshot
+            .active_source
+            .as_ref()
+            .is_some_and(|source| source.is_compiling)
+        {
+            warnings.push("A parametric recompile/verification is still running.".to_owned());
+        }
+        if snapshot.is_stage_running {
+            warnings.push("A stage pipeline or verification run is still active.".to_owned());
+        }
+        warnings
     }
 
     /// Reconciles local UI state when a new [`AppSnapshot`] arrives.
@@ -396,5 +488,59 @@ impl UiLocalState {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod close_confirm_tests {
+    use super::{CloseConfirmState, CloseRequestOutcome};
+
+    #[test]
+    fn initial_close_request_cancels_and_opens_modal() {
+        let mut state = CloseConfirmState::default();
+        assert_eq!(
+            state.on_close_requested(),
+            CloseRequestOutcome::CancelAndConfirm
+        );
+        assert!(state.confirm_open);
+        assert!(!state.allow_close);
+    }
+
+    #[test]
+    fn cancel_dismisses_modal_without_quitting() {
+        let mut state = CloseConfirmState::default();
+        let _ = state.on_close_requested();
+        state.cancel();
+        assert!(!state.confirm_open);
+        assert!(!state.allow_close);
+        assert_eq!(
+            state.on_close_requested(),
+            CloseRequestOutcome::CancelAndConfirm
+        );
+    }
+
+    #[test]
+    fn confirm_quit_allows_subsequent_close() {
+        let mut state = CloseConfirmState::default();
+        let _ = state.on_close_requested();
+        state.confirm_quit();
+        assert!(!state.confirm_open);
+        assert!(state.allow_close);
+        assert_eq!(state.on_close_requested(), CloseRequestOutcome::Proceed);
+    }
+
+    #[test]
+    fn repeated_close_requests_while_modal_open_stay_idempotent() {
+        let mut state = CloseConfirmState::default();
+        for _ in 0..5 {
+            assert_eq!(
+                state.on_close_requested(),
+                CloseRequestOutcome::CancelAndConfirm
+            );
+            assert!(state.confirm_open);
+            assert!(!state.allow_close);
+        }
+        state.cancel();
+        assert!(!state.confirm_open);
     }
 }
