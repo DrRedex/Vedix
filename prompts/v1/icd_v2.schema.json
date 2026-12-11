@@ -1,0 +1,547 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CrossDomainIcdV2",
+  "description": "Locked Stage 4 Cross-Domain Interface Control Document (ICD) v2.0 coupling Mechanical (Enclosure Global Frame, mm), PCB (PCB Local 2D Frame, mm), Electrical, Thermal, and Software domains.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "icd_version",
+    "coordinate_frame",
+    "thermal",
+    "mechanical",
+    "pcb",
+    "electrical",
+    "software"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "2.0"
+    },
+    "icd_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "coordinate_frame": {
+      "type": "object",
+      "description": "Coordinate frame definition. mechanical.* coordinates are in the Enclosure Global Coordinate Frame (mm). pcb.* and electrical.connectors[].position_mm are in the PCB Local 2D Coordinate Frame (mm, XY on the board datum plane), mapped to Enclosure Global Frame via P_enc = R_xyz(pcb_rotation_deg) * [x_pcb, y_pcb, z_local]^T + pcb_origin_in_enclosure_mm.",
+      "additionalProperties": false,
+      "required": [
+        "units",
+        "enclosure_frame_description",
+        "pcb_local_frame_description",
+        "up_axis",
+        "pcb_origin_in_enclosure_mm",
+        "pcb_rotation_deg"
+      ],
+      "properties": {
+        "units": {
+          "type": "string",
+          "const": "mm"
+        },
+        "enclosure_frame_description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pcb_local_frame_description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "up_axis": {
+          "type": "string",
+          "enum": ["+Z", "+Y"]
+        },
+        "pcb_origin_in_enclosure_mm": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": { "type": "number" }
+        },
+        "pcb_rotation_deg": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": { "type": "number" }
+        }
+      }
+    },
+    "thermal": {
+      "type": "object",
+      "description": "Shared thermal envelope constraints for CAD heatsink/ventilation, PCB copper/power dissipation, and Stage 5 integration verification.",
+      "additionalProperties": false,
+      "required": [
+        "estimated_power_w",
+        "max_ambient_temp_c",
+        "max_component_temp_c",
+        "cooling_strategy",
+        "notes"
+      ],
+      "properties": {
+        "estimated_power_w": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "max_ambient_temp_c": {
+          "type": ["number", "null"]
+        },
+        "max_component_temp_c": {
+          "type": ["number", "null"]
+        },
+        "cooling_strategy": {
+          "type": ["string", "null"]
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    },
+    "mechanical": {
+      "type": "object",
+      "description": "Enclosure and mechanical mounting geometry expressed strictly in the Enclosure Global Coordinate Frame (mm).",
+      "additionalProperties": false,
+      "required": [
+        "enclosure_outer_bbox_mm",
+        "enclosure_cavity_mm",
+        "wall_thickness_mm",
+        "min_clearance_mm",
+        "mounting_holes",
+        "connector_cutouts"
+      ],
+      "properties": {
+        "enclosure_outer_bbox_mm": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["min_mm", "max_mm"],
+          "properties": {
+            "min_mm": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": { "type": "number" }
+            },
+            "max_mm": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": { "type": "number" }
+            }
+          }
+        },
+        "enclosure_cavity_mm": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["min_mm", "max_mm"],
+          "properties": {
+            "min_mm": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": { "type": "number" }
+            },
+            "max_mm": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": { "type": "number" }
+            }
+          }
+        },
+        "wall_thickness_mm": {
+          "type": "number",
+          "minimum": 0.1
+        },
+        "min_clearance_mm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "mounting_holes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "source_interface_id",
+              "position_mm",
+              "axis_normal",
+              "diameter_mm",
+              "thread_or_fastener",
+              "boss_height_mm",
+              "keepout_radius_mm",
+              "tolerance_mm"
+            ],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "source_interface_id": { "type": ["string", "null"] },
+              "position_mm": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": { "type": "number" }
+              },
+              "axis_normal": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": { "type": "number" }
+              },
+              "diameter_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "thread_or_fastener": { "type": ["string", "null"] },
+              "boss_height_mm": { "type": ["number", "null"], "minimum": 0 },
+              "keepout_radius_mm": { "type": "number", "minimum": 0 },
+              "tolerance_mm": { "type": "number", "minimum": 0 }
+            }
+          }
+        },
+        "connector_cutouts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "source_interface_id",
+              "connector_id",
+              "face",
+              "center_mm",
+              "size_mm",
+              "clearance_mm"
+            ],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "source_interface_id": { "type": ["string", "null"] },
+              "connector_id": { "type": "string", "minLength": 1 },
+              "face": {
+                "type": "string",
+                "enum": ["+X", "-X", "+Y", "-Y", "+Z", "-Z"]
+              },
+              "center_mm": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": { "type": "number" }
+              },
+              "size_mm": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": { "type": "number", "minimum": 0 }
+              },
+              "clearance_mm": { "type": "number", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "pcb": {
+      "type": "object",
+      "description": "PCB physical geometry expressed strictly in the PCB Local 2D Coordinate Frame (mm, XY on the board datum plane).",
+      "additionalProperties": false,
+      "required": [
+        "board_id",
+        "thickness_mm",
+        "layer_count",
+        "outline_polygon_mm",
+        "max_component_height_top_mm",
+        "max_component_height_bottom_mm",
+        "estimated_power_w",
+        "mounting_holes",
+        "keepout_zones"
+      ],
+      "properties": {
+        "board_id": { "type": "string", "minLength": 1 },
+        "thickness_mm": { "type": "number", "exclusiveMinimum": 0 },
+        "layer_count": {
+          "type": "integer",
+          "enum": [1, 2, 4, 6, 8]
+        },
+        "outline_polygon_mm": {
+          "type": "array",
+          "minItems": 3,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "number" }
+          }
+        },
+        "max_component_height_top_mm": { "type": "number", "minimum": 0 },
+        "max_component_height_bottom_mm": { "type": "number", "minimum": 0 },
+        "estimated_power_w": { "type": ["number", "null"], "minimum": 0 },
+        "mounting_holes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "source_interface_id",
+              "position_mm",
+              "diameter_mm",
+              "keepout_radius_mm",
+              "plated",
+              "tolerance_mm"
+            ],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "source_interface_id": { "type": ["string", "null"] },
+              "position_mm": {
+                "type": "array",
+                "description": "PCB Local 2D XY coordinate [x_mm, y_mm] relative to PCB origin.",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": { "type": "number" }
+              },
+              "diameter_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "keepout_radius_mm": { "type": "number", "minimum": 0 },
+              "plated": { "type": "boolean" },
+              "tolerance_mm": { "type": "number", "minimum": 0 }
+            }
+          }
+        },
+        "keepout_zones": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "layer", "polygon_mm", "reason"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "layer": {
+                "type": "string",
+                "enum": ["F.Cu", "B.Cu", "All", "F.CrtYd", "B.CrtYd"]
+              },
+              "polygon_mm": {
+                "type": "array",
+                "minItems": 3,
+                "items": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "items": { "type": "number" }
+                }
+              },
+              "reason": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "electrical": {
+      "type": "object",
+      "description": "Power rail budgets and physical connector pinouts/placements (connector position_mm in PCB Local 2D Frame).",
+      "additionalProperties": false,
+      "required": ["power_rails", "connectors"],
+      "properties": {
+        "power_rails": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "rail_id",
+              "source_interface_id",
+              "net_name",
+              "nominal_v",
+              "tolerance_pct",
+              "max_current_a",
+              "max_ripple_mv",
+              "source_subsystem",
+              "consumers"
+            ],
+            "properties": {
+              "rail_id": { "type": "string", "minLength": 1 },
+              "source_interface_id": { "type": ["string", "null"] },
+              "net_name": { "type": "string", "minLength": 1 },
+              "nominal_v": { "type": "number" },
+              "tolerance_pct": { "type": "number", "minimum": 0 },
+              "max_current_a": { "type": "number", "minimum": 0 },
+              "max_ripple_mv": { "type": ["number", "null"], "minimum": 0 },
+              "source_subsystem": { "type": "string", "minLength": 1 },
+              "consumers": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "subsystem_id",
+                    "typical_current_a",
+                    "peak_current_a"
+                  ],
+                  "properties": {
+                    "subsystem_id": { "type": "string", "minLength": 1 },
+                    "typical_current_a": { "type": "number", "minimum": 0 },
+                    "peak_current_a": { "type": "number", "minimum": 0 }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "connectors": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "connector_id",
+              "source_interface_id",
+              "ref_des",
+              "part_type",
+              "footprint",
+              "side",
+              "position_mm",
+              "rotation_deg",
+              "has_enclosure_cutout",
+              "pins"
+            ],
+            "properties": {
+              "connector_id": { "type": "string", "minLength": 1 },
+              "source_interface_id": { "type": ["string", "null"] },
+              "ref_des": { "type": "string", "minLength": 1 },
+              "part_type": { "type": "string" },
+              "footprint": { "type": "string", "minLength": 1 },
+              "side": {
+                "type": "string",
+                "enum": ["top", "bottom"]
+              },
+              "position_mm": {
+                "type": "array",
+                "description": "PCB Local 2D XY coordinate [x_mm, y_mm] relative to PCB origin.",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": { "type": "number" }
+              },
+              "rotation_deg": { "type": "number" },
+              "has_enclosure_cutout": { "type": "boolean" },
+              "pins": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "pin_number",
+                    "signal_name",
+                    "net_name",
+                    "direction",
+                    "voltage_domain_v"
+                  ],
+                  "properties": {
+                    "pin_number": { "type": "string", "minLength": 1 },
+                    "signal_name": { "type": "string", "minLength": 1 },
+                    "net_name": { "type": "string", "minLength": 1 },
+                    "direction": {
+                      "type": "string",
+                      "enum": [
+                        "power_in",
+                        "power_out",
+                        "gnd",
+                        "input",
+                        "output",
+                        "bidir",
+                        "nc"
+                      ]
+                    },
+                    "voltage_domain_v": { "type": ["number", "null"] }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "software": {
+      "type": "object",
+      "description": "Software/firmware communications protocols, bus bindings, and OpenAPI schema reference.",
+      "additionalProperties": false,
+      "required": ["openapi_spec_ref", "comms_protocols"],
+      "properties": {
+        "openapi_spec_ref": { "type": ["string", "null"] },
+        "comms_protocols": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "protocol_id",
+              "source_interface_id",
+              "bus_type",
+              "scope",
+              "connector_id",
+              "signal_nets",
+              "data_rate_bps",
+              "framing",
+              "endpoints_or_messages"
+            ],
+            "properties": {
+              "protocol_id": { "type": "string", "minLength": 1 },
+              "source_interface_id": { "type": ["string", "null"] },
+              "bus_type": {
+                "type": "string",
+                "enum": [
+                  "uart",
+                  "spi",
+                  "i2c",
+                  "can",
+                  "usb",
+                  "ethernet",
+                  "ble",
+                  "wifi",
+                  "http_rest",
+                  "websocket",
+                  "grpc",
+                  "pwm",
+                  "adc",
+                  "gpio"
+                ]
+              },
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "external_connector",
+                  "board_internal",
+                  "wireless_or_network"
+                ]
+              },
+              "connector_id": { "type": ["string", "null"] },
+              "signal_nets": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "data_rate_bps": {
+                "type": ["integer", "null"],
+                "minimum": 0
+              },
+              "framing": { "type": "string" },
+              "endpoints_or_messages": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "name",
+                    "direction",
+                    "rate_hz",
+                    "payload_schema_ref"
+                  ],
+                  "properties": {
+                    "name": { "type": "string", "minLength": 1 },
+                    "direction": {
+                      "type": "string",
+                      "enum": ["tx", "rx", "bidir", "request_response"]
+                    },
+                    "rate_hz": { "type": ["number", "null"], "minimum": 0 },
+                    "payload_schema_ref": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -445,8 +445,7 @@ fn context_assembler_filters_superseded_and_future_decisions_and_enforces_upstre
             ledger_decisions: vec![d0_old.clone(), d0_active.clone(), d3_future.clone()],
             approved_outputs: ApprovedUpstreamOutputs {
                 stage0_intake: Some(sample_stage0()),
-                stage1_prior_art: None,
-                stage2_tradeoffs: None,
+                ..ApprovedUpstreamOutputs::default()
             },
             stage_input: CurrentStageInput::Stage2Tradeoffs {
                 revision_feedback: None,
@@ -472,7 +471,7 @@ fn context_assembler_filters_superseded_and_future_decisions_and_enforces_upstre
             approved_outputs: ApprovedUpstreamOutputs {
                 stage0_intake: Some(sample_stage0()),
                 stage1_prior_art: Some(sample_stage1()),
-                stage2_tradeoffs: None,
+                ..ApprovedUpstreamOutputs::default()
             },
             stage_input: CurrentStageInput::Stage2Tradeoffs {
                 revision_feedback: None,
@@ -734,7 +733,7 @@ fn context_assembler_excludes_raw_thread_messages_superseded_chains_and_future_d
             approved_outputs: ApprovedUpstreamOutputs {
                 stage0_intake: Some(sample_stage0()),
                 stage1_prior_art: Some(sample_stage1()),
-                stage2_tradeoffs: None,
+                ..ApprovedUpstreamOutputs::default()
             },
             stage_input: CurrentStageInput::Stage2Tradeoffs {
                 revision_feedback: None,
@@ -776,6 +775,7 @@ fn context_assembler_excludes_raw_thread_messages_superseded_chains_and_future_d
                 stage0_intake: Some(sample_stage0()),
                 stage1_prior_art: Some(sample_stage1()),
                 stage2_tradeoffs: Some(sample_stage2()),
+                ..ApprovedUpstreamOutputs::default()
             },
             stage_input: CurrentStageInput::Stage3Feasibility {
                 revision_feedback: None,

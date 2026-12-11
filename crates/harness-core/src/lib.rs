@@ -8,6 +8,7 @@ pub mod ids;
 pub mod models;
 pub mod orchestrator;
 pub mod prompt_registry;
+pub mod stage4;
 pub mod stage_schemas;
 
 pub use context_assembler::{
@@ -34,9 +35,17 @@ pub use orchestrator::{
     StageDecisionWrite, StageGateOutcome, StageLlmPort, StageLlmRequest, StageLlmResponse,
     StageLlmTaskHint, StageMcpCall, StageMcpPort, StageMcpResult, StageMessageWrite,
     StageOrchestrator, StageOrchestratorConfig, StageRunResult, StageStorePort,
-    DEFAULT_SEARCH_MCP_SERVER,
+    StageVerificationWrite, DEFAULT_CAD_MCP_SERVER, DEFAULT_EDA_MCP_SERVER,
+    DEFAULT_SEARCH_MCP_SERVER, DEFAULT_SW_MCP_SERVER,
 };
 pub use prompt_registry::{PromptKey, PromptRegistry, PromptRegistryError, PromptTemplate};
+pub use stage4::{
+    compile_and_ingest, CompileAndIngestOutcome, CompileAndIngestRequest, McpArtifactDescriptor,
+    McpToolDiagnostic, McpToolErrorPayload, Stage4AttemptEvent, Stage4DomainResult,
+    Stage4IcdResult, Stage4MechanicalOutput, Stage4PcbOutput, Stage4RepairOutput,
+    Stage4SoftwareModule, Stage4SoftwareOutput, Stage4SoftwareSpec, MAX_STAGE4_REPAIR_RETRIES,
+    NON_RETRYABLE_MCP_ERROR_CODES,
+};
 pub use stage_schemas::{
     extract_stage3_criticality_from_decisions, BudgetAllocation, CitationSourceKind,
     ComplexityLevel, ConceptEnvelopeEstimate, ConstraintCategory, CriterionScore,

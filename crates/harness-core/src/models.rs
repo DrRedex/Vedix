@@ -408,13 +408,19 @@ pub enum ArtifactKind {
     Gltf,
     Step,
     Stl,
+    ThreeMf,
+    PcbScript,
     KicadSch,
     KicadPcb,
     GerberZip,
     BomCsv,
+    PnpCsv,
+    ErcDrcJson,
     SwSpec,
     IcdJson,
+    OpenApiYaml,
     DiagramSvg,
+    RepoScaffoldZip,
     SolverSpec,
     SolverLog,
     IntegrationReport,
@@ -435,13 +441,19 @@ impl ArtifactKind {
             Self::Gltf => "gltf",
             Self::Step => "step",
             Self::Stl => "stl",
+            Self::ThreeMf => "three_mf",
+            Self::PcbScript => "pcb_script",
             Self::KicadSch => "kicad_sch",
             Self::KicadPcb => "kicad_pcb",
             Self::GerberZip => "gerber_zip",
             Self::BomCsv => "bom_csv",
+            Self::PnpCsv => "pnp_csv",
+            Self::ErcDrcJson => "erc_drc_json",
             Self::SwSpec => "sw_spec",
             Self::IcdJson => "icd_json",
+            Self::OpenApiYaml => "openapi_yaml",
             Self::DiagramSvg => "diagram_svg",
+            Self::RepoScaffoldZip => "repo_scaffold_zip",
             Self::SolverSpec => "solver_spec",
             Self::SolverLog => "solver_log",
             Self::IntegrationReport => "integration_report",
@@ -462,19 +474,55 @@ impl ArtifactKind {
             "gltf" => Self::Gltf,
             "step" => Self::Step,
             "stl" => Self::Stl,
+            "three_mf" => Self::ThreeMf,
+            "pcb_script" => Self::PcbScript,
             "kicad_sch" => Self::KicadSch,
             "kicad_pcb" => Self::KicadPcb,
             "gerber_zip" => Self::GerberZip,
             "bom_csv" => Self::BomCsv,
+            "pnp_csv" => Self::PnpCsv,
+            "erc_drc_json" => Self::ErcDrcJson,
             "sw_spec" => Self::SwSpec,
             "icd_json" => Self::IcdJson,
+            "openapi_yaml" => Self::OpenApiYaml,
             "diagram_svg" => Self::DiagramSvg,
+            "repo_scaffold_zip" => Self::RepoScaffoldZip,
             "solver_spec" => Self::SolverSpec,
             "solver_log" => Self::SolverLog,
             "integration_report" => Self::IntegrationReport,
             "typst_source" => Self::TypstSource,
             "packet_pdf" => Self::PacketPdf,
             other => Self::Other(other.to_owned()),
+        }
+    }
+
+    /// Returns `true` when this artifact kind is an editable parametric source file in WP2.
+    #[must_use]
+    pub fn is_editable_parametric_source(&self) -> bool {
+        matches!(
+            self,
+            Self::CadScript | Self::PcbScript | Self::IcdJson | Self::OpenApiYaml | Self::SwSpec
+        )
+    }
+
+    /// Canonical engineering domain associated with this artifact kind.
+    #[must_use]
+    pub fn default_domain(&self) -> Domain {
+        match self {
+            Self::CadScript | Self::Gltf | Self::Step | Self::Stl | Self::ThreeMf => {
+                Domain::Mechanical
+            }
+            Self::PcbScript
+            | Self::KicadSch
+            | Self::KicadPcb
+            | Self::GerberZip
+            | Self::BomCsv
+            | Self::PnpCsv
+            | Self::ErcDrcJson => Domain::Pcb,
+            Self::SwSpec | Self::OpenApiYaml | Self::DiagramSvg | Self::RepoScaffoldZip => {
+                Domain::Software
+            }
+            _ => Domain::System,
         }
     }
 }

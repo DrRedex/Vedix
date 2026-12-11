@@ -13,10 +13,11 @@ pub mod wp4_slots;
 
 pub use app::HarnessApp;
 pub use bridge::{
-    AppSnapshot, LogEntry, LogLevel, LogRingBuffer, McpServerHealth, OrchestrationPorts,
-    ParametricSourceSnapshot, RuntimeBridge, StageCardsSnapshot, StageGateState, StoreConfig,
-    StreamBuffers, TelemetrySnapshot, ThreadMessageView, ThreadSnapshot, TokenDelta,
-    TransparencyBlockHeader, TransparencyBlockId, TransparencyKind, TransparencyPayload, UiCommand,
+    load_default_wp6_mcp_config, resolve_workspace_root, AppSnapshot, LogEntry, LogLevel,
+    LogRingBuffer, McpServerHealth, OrchestrationPorts, ParametricSourceSnapshot, RuntimeBridge,
+    StageCardsSnapshot, StageGateState, StoreConfig, StreamBuffers, TelemetrySnapshot,
+    ThreadMessageView, ThreadSnapshot, TokenDelta, TransparencyBlockHeader, TransparencyBlockId,
+    TransparencyKind, TransparencyPayload, UiCommand,
 };
 pub use dock::{default_dock_state, HarnessTabViewer, WorkbenchTab};
 pub use state::{LogFilterState, SourceEditorBuffer, StageCardDraftState, UiLocalState};

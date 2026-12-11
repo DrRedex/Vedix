@@ -4,11 +4,12 @@ use async_trait::async_trait;
 use harness_core::{
     Artifact, Blake3Hash, Decision, Domain, Iteration, IterationId, Message, OrchestratorError,
     Project, ProjectId, Stage, StageArtifactWrite, StageDecisionWrite, StageMessageWrite,
-    StageStorePort, Thread, ThreadId, ThreadStatus, TransitionOutcome,
+    StageStorePort, StageVerificationWrite, Thread, ThreadId, ThreadStatus, TransitionOutcome,
+    Verification,
 };
 
 use crate::error::StoreError;
-use crate::params::{NewArtifactBytes, NewDecision, NewMessage};
+use crate::params::{NewArtifactBytes, NewDecision, NewMessage, NewVerification};
 use crate::store::HarnessStore;
 
 fn map_store_err(err: StoreError) -> OrchestratorError {
@@ -176,5 +177,23 @@ impl StageStorePort for HarnessStore {
         HarnessStore::branch_iteration(self, parent_id, branch_stage, new_version_tag)
             .await
             .map_err(map_store_err)
+    }
+
+    async fn record_verification(
+        &self,
+        input: StageVerificationWrite,
+    ) -> Result<Verification, OrchestratorError> {
+        HarnessStore::record_verification(
+            self,
+            NewVerification {
+                artifact_id: input.artifact_id,
+                tier: input.tier,
+                status: input.status,
+                metrics_json: input.metrics_json,
+                report_md: input.report_md,
+            },
+        )
+        .await
+        .map_err(map_store_err)
     }
 }

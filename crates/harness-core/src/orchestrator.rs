@@ -22,6 +22,11 @@ use crate::models::{
     MessageRole, Project, Stage, Thread, ThreadStatus, TokenUsage,
 };
 use crate::prompt_registry::{PromptKey, PromptRegistryError};
+use crate::stage4::{
+    compile_and_ingest, CompileAndIngestRequest, McpToolErrorPayload, Stage4AttemptEvent,
+    Stage4DomainResult, Stage4IcdResult, Stage4MechanicalOutput, Stage4PcbOutput,
+    Stage4RepairOutput, Stage4SoftwareOutput, MAX_STAGE4_REPAIR_RETRIES,
+};
 use crate::stage_schemas::{
     NormalizedCitation, Stage0IntakeOutput, Stage1PriorArtOutput, Stage1SearchPlan,
     Stage2TradeoffsOutput, Stage3FeasibilityOutput, StageGateApproval,
@@ -29,6 +34,12 @@ use crate::stage_schemas::{
 
 /// Default MCP server name for `mcp-servers/search`.
 pub const DEFAULT_SEARCH_MCP_SERVER: &str = "search";
+/// Default MCP server name for `mcp-servers/cad`.
+pub const DEFAULT_CAD_MCP_SERVER: &str = "cad";
+/// Default MCP server name for `mcp-servers/eda`.
+pub const DEFAULT_EDA_MCP_SERVER: &str = "eda";
+/// Default MCP server name for `mcp-servers/sw`.
+pub const DEFAULT_SW_MCP_SERVER: &str = "sw";
 
 /// Errors returned by [`StageOrchestrator`] and its port adapters.
 #[derive(Debug, thiserror::Error)]
@@ -43,11 +54,26 @@ pub enum OrchestratorError {
     Store(String),
     #[error("LLM error: {0}")]
     Llm(String),
+    #[error("LLM token/cost budget exceeded: {0}")]
+    BudgetExceeded(String),
     #[error("MCP tool error ({server}/{tool}): {message}")]
     Mcp {
         server: String,
         tool: String,
         message: String,
+    },
+    #[error("non-retryable MCP error ({server}/{tool} [{error_code}]): {message}")]
+    NonRetryableMcpError {
+        server: String,
+        tool: String,
+        error_code: String,
+        message: String,
+    },
+    #[error("BLAKE3 integrity mismatch for `{filename}`: expected {expected}, actual {actual}")]
+    IntegrityMismatch {
+        filename: String,
+        expected: String,
+        actual: String,
     },
     #[error("missing required stage artifact ({kind:?} at stage {stage:?})")]
     MissingStageArtifact { stage: Stage, kind: ArtifactKind },
@@ -72,6 +98,11 @@ pub enum StageLlmTaskHint {
     LiteratureSynthesis,
     TradeoffDesign,
     FeasibilityAnalysis,
+    IcdSynthesis,
+    ParametricCadCodegen,
+    ParametricPcbCodegen,
+    SoftwareArchitecture,
+    ParametricRepair,
 }
 
 /// Structured LLM call request issued by [`StageOrchestrator`].
@@ -158,6 +189,16 @@ pub struct StageDecisionWrite {
     pub supersedes_decision_id: Option<DecisionId>,
 }
 
+/// Write envelope for persisting a [`Verification`] record tied to an artifact.
+#[derive(Debug, Clone)]
+pub struct StageVerificationWrite {
+    pub artifact_id: crate::ids::ArtifactId,
+    pub tier: crate::models::CriticalityTier,
+    pub status: crate::models::VerificationStatus,
+    pub metrics_json: Value,
+    pub report_md: String,
+}
+
 /// Persistence port implemented by `harness-store::HarnessStore`.
 #[async_trait]
 pub trait StageStorePort: Send + Sync {
@@ -215,6 +256,10 @@ pub trait StageStorePort: Send + Sync {
         branch_stage: Stage,
         new_version_tag: String,
     ) -> Result<Iteration, OrchestratorError>;
+    async fn record_verification(
+        &self,
+        input: StageVerificationWrite,
+    ) -> Result<crate::models::Verification, OrchestratorError>;
 }
 
 /// Structured LLM port implemented by `harness-llm::LlmRouter`.
@@ -246,6 +291,24 @@ pub struct StageOrchestratorConfig {
     pub max_search_results_per_query: usize,
     /// Per-call timeout (ms) for Stage 1 search MCP tool calls.
     pub search_tool_timeout_ms: u64,
+    /// Registered MCP server name for `mcp-servers/cad`.
+    pub cad_mcp_server: String,
+    /// Registered MCP server name for `mcp-servers/eda`.
+    pub eda_mcp_server: String,
+    /// Registered MCP server name for `mcp-servers/sw`.
+    pub sw_mcp_server: String,
+    /// Maximum bounded repair retries per Stage 4 compile loop (clamped `<= 4`, default `3`).
+    pub stage4_max_retries: usize,
+    /// Per-call timeout (ms) for Stage 4 MCP compile tool calls.
+    pub stage4_tool_timeout_ms: u64,
+}
+
+impl StageOrchestratorConfig {
+    /// Returns `stage4_max_retries` clamped to the hard contract ceiling (`<= 4`).
+    #[must_use]
+    pub fn effective_stage4_max_retries(&self) -> usize {
+        self.stage4_max_retries.min(MAX_STAGE4_REPAIR_RETRIES)
+    }
 }
 
 impl Default for StageOrchestratorConfig {
@@ -254,6 +317,11 @@ impl Default for StageOrchestratorConfig {
             search_mcp_server: DEFAULT_SEARCH_MCP_SERVER.to_owned(),
             max_search_results_per_query: 5,
             search_tool_timeout_ms: 20_000,
+            cad_mcp_server: DEFAULT_CAD_MCP_SERVER.to_owned(),
+            eda_mcp_server: DEFAULT_EDA_MCP_SERVER.to_owned(),
+            sw_mcp_server: DEFAULT_SW_MCP_SERVER.to_owned(),
+            stage4_max_retries: 3,
+            stage4_tool_timeout_ms: 60_000,
         }
     }
 }
@@ -299,6 +367,7 @@ pub struct StageOrchestrator<S, L, M> {
     mcp: Arc<M>,
     assembler: ContextAssembler,
     config: StageOrchestratorConfig,
+    stage4_event_sink: Option<Arc<dyn Fn(Stage4AttemptEvent) + Send + Sync>>,
 }
 
 impl<S, L, M> StageOrchestrator<S, L, M>
@@ -315,6 +384,7 @@ where
             mcp,
             assembler,
             config: StageOrchestratorConfig::default(),
+            stage4_event_sink: None,
         }
     }
 
@@ -332,12 +402,32 @@ where
             mcp,
             assembler,
             config,
+            stage4_event_sink: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_stage4_event_sink(
+        mut self,
+        sink: Arc<dyn Fn(Stage4AttemptEvent) + Send + Sync>,
+    ) -> Self {
+        self.stage4_event_sink = Some(sink);
+        self
     }
 
     #[must_use]
     pub fn assembler(&self) -> &ContextAssembler {
         &self.assembler
+    }
+
+    #[must_use]
+    pub fn mcp(&self) -> &Arc<M> {
+        &self.mcp
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &StageOrchestratorConfig {
+        &self.config
     }
 
     // =========================================================================
@@ -675,7 +765,7 @@ where
             approved_outputs: ApprovedUpstreamOutputs {
                 stage0_intake: Some(stage0),
                 stage1_prior_art: Some(stage1),
-                stage2_tradeoffs: None,
+                ..ApprovedUpstreamOutputs::default()
             },
             stage_input: CurrentStageInput::Stage2Tradeoffs { revision_feedback },
         })?;
@@ -780,6 +870,7 @@ where
                 stage0_intake: Some(stage0),
                 stage1_prior_art: Some(stage1),
                 stage2_tradeoffs: Some(stage2),
+                ..ApprovedUpstreamOutputs::default()
             },
             stage_input: CurrentStageInput::Stage3Feasibility { revision_feedback },
         })?;
@@ -874,6 +965,1035 @@ where
             assembled_context: assembled,
             total_usage: llm_resp.usage,
         })
+    }
+
+    // =========================================================================
+    // Stage 4 — Domain Engineering (Phase 4A Locked ICD + Phase 4B Bounded Repair)
+    // =========================================================================
+
+    /// Phase 4A: Synthesizes `CrossDomainIcdV2` from Stage 3 + active Decision Ledger,
+    /// validates it via `sw/sw_validate_icd_and_openapi` with bounded repairs (max 4 retries),
+    /// and freezes it as an immutable `ArtifactKind::IcdJson` artifact for Phase 4B.
+    pub async fn run_stage4_phase4a_icd(
+        &self,
+        iteration_id: IterationId,
+        thread_id: ThreadId,
+        revision_feedback: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<Stage4IcdResult, OrchestratorError> {
+        let (project, iteration) = self
+            .load_mutable_iteration(iteration_id, Stage::DomainEngineering)
+            .await?;
+        let decisions = self
+            .store
+            .active_decisions_at_stage(iteration_id, Stage::DomainEngineering)
+            .await?;
+        let stage3: Stage3FeasibilityOutput = self
+            .load_latest_stage_json(
+                iteration_id,
+                Stage::Feasibility,
+                &ArtifactKind::FeasibilityReport,
+            )
+            .await?;
+
+        let max_attempts = 1 + self.config.effective_stage4_max_retries();
+        let mut total_usage = TokenUsage {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            cost_usd: None,
+        };
+        let mut current_icd: Option<Value> = None;
+        let mut last_error: Option<McpToolErrorPayload> = None;
+
+        for attempt in 1..=max_attempts {
+            if cancel.is_cancelled() {
+                return Err(OrchestratorError::Cancelled);
+            }
+
+            let (assembled, icd_candidate, model_id, call_usage) = if attempt == 1 {
+                let assembled = self.assembler.assemble(&StageContextInput {
+                    project_name: project.name.clone(),
+                    project_description: project.description.clone(),
+                    iteration_version_tag: iteration.version_tag.clone(),
+                    target_stage: Stage::DomainEngineering,
+                    ledger_decisions: decisions.clone(),
+                    approved_outputs: ApprovedUpstreamOutputs {
+                        stage3_feasibility: Some(stage3.clone()),
+                        ..ApprovedUpstreamOutputs::default()
+                    },
+                    stage_input: CurrentStageInput::Stage4IcdSynthesis {
+                        revision_feedback: revision_feedback.clone(),
+                    },
+                })?;
+                let llm_resp = self
+                    .invoke_structured::<Value>(
+                        iteration_id,
+                        thread_id,
+                        Stage::DomainEngineering,
+                        Domain::System,
+                        StageLlmTaskHint::IcdSynthesis,
+                        &assembled,
+                        cancel.clone(),
+                    )
+                    .await?;
+                (assembled, llm_resp.output, llm_resp.model_id, llm_resp.usage)
+            } else {
+                let prev = current_icd.as_ref().ok_or_else(|| {
+                    OrchestratorError::ParseOutput {
+                        stage: Stage::DomainEngineering,
+                        message: "missing previous ICD JSON for repair".to_owned(),
+                    }
+                })?;
+                let err = last_error.clone().ok_or_else(|| {
+                    OrchestratorError::ParseOutput {
+                        stage: Stage::DomainEngineering,
+                        message: "missing compiler error for ICD repair".to_owned(),
+                    }
+                })?;
+                let prev_pretty = serde_json::to_string_pretty(prev).unwrap_or_default();
+                let assembled = self.assembler.assemble(&StageContextInput {
+                    project_name: project.name.clone(),
+                    project_description: project.description.clone(),
+                    iteration_version_tag: iteration.version_tag.clone(),
+                    target_stage: Stage::DomainEngineering,
+                    ledger_decisions: decisions.clone(),
+                    approved_outputs: ApprovedUpstreamOutputs::default(),
+                    stage_input: CurrentStageInput::Stage4Repair {
+                        domain: Domain::System,
+                        previous_source: prev_pretty,
+                        error: err,
+                        locked_icd_json: None,
+                    },
+                })?;
+                let repair_resp = self
+                    .invoke_structured::<Stage4RepairOutput>(
+                        iteration_id,
+                        thread_id,
+                        Stage::DomainEngineering,
+                        Domain::System,
+                        StageLlmTaskHint::ParametricRepair,
+                        &assembled,
+                        cancel.clone(),
+                    )
+                    .await?;
+                let parsed: Value = serde_json::from_str(&repair_resp.output.updated_content)
+                    .map_err(|e| OrchestratorError::ParseOutput {
+                        stage: Stage::DomainEngineering,
+                        message: format!("repaired ICD is not valid JSON: {e}"),
+                    })?;
+                self.assembler
+                    .registry()
+                    .validate_value(PromptKey::Stage4IcdSynthesis, &parsed)?;
+                (
+                    assembled,
+                    parsed,
+                    repair_resp.model_id,
+                    repair_resp.usage,
+                )
+            };
+
+            total_usage = sum_usage(&total_usage, &call_usage);
+            current_icd = Some(icd_candidate.clone());
+
+            let compile_res = compile_and_ingest(
+                self.store.as_ref(),
+                self.mcp.as_ref(),
+                CompileAndIngestRequest {
+                    iteration_id,
+                    stage: Stage::DomainEngineering,
+                    domain: Domain::System,
+                    thread_id,
+                    server_name: self.config.sw_mcp_server.clone(),
+                    tool_name: "sw_validate_icd_and_openapi".to_owned(),
+                    arguments: json!({
+                        "icd_json": icd_candidate,
+                        "openapi_yaml": null,
+                    }),
+                    timeout_ms: Some(self.config.stage4_tool_timeout_ms),
+                    fallback_verification_artifact_id: None,
+                    verification_tier: crate::models::CriticalityTier::Tier1Heuristic,
+                },
+                cancel.clone(),
+            )
+            .await?;
+
+            match compile_res {
+                Ok(outcome) => {
+                    self.emit_stage4_event(Stage4AttemptEvent {
+                        attempt,
+                        max_attempts,
+                        domain: Domain::System,
+                        server_name: self.config.sw_mcp_server.clone(),
+                        tool_name: "sw_validate_icd_and_openapi".to_owned(),
+                        succeeded: true,
+                        error_code: None,
+                        message: format!(
+                            "Phase 4A ICD validated and locked on attempt {attempt}/{max_attempts}"
+                        ),
+                        duration_ms: outcome.duration_ms,
+                    });
+
+                    let icd_artifact = match outcome
+                        .ingested_artifacts
+                        .into_iter()
+                        .find(|a| a.kind == ArtifactKind::IcdJson)
+                    {
+                        Some(art) => art,
+                        None => {
+                            self.store_json_artifact(
+                                iteration_id,
+                                Stage::DomainEngineering,
+                                Domain::System,
+                                ArtifactKind::IcdJson,
+                                "cross_domain_icd_v2.json",
+                                "stage4/system/cross_domain_icd_v2.json",
+                                &icd_candidate,
+                                json!({ "schema_version": "2.0", "phase": "4A" }),
+                            )
+                            .await?
+                        }
+                    };
+
+                    let transparency = json!([
+                        assembled.to_transparency_block(),
+                        {
+                            "kind": "mcp_jsonrpc",
+                            "title": format!("MCP {}/sw_validate_icd_and_openapi [attempt {attempt}/{max_attempts}] ({} ms)", self.config.sw_mcp_server, outcome.duration_ms),
+                            "body": format!("REQUEST:\n{}\n\nRESPONSE:\n{}", outcome.raw_request_json, outcome.raw_response_json),
+                        }
+                    ]);
+                    let _ = self
+                        .store
+                        .append_message(StageMessageWrite {
+                            thread_id,
+                            role: MessageRole::Assistant,
+                            content: format!(
+                                "### Stage 4A: CrossDomainIcdV2 Validated & Locked (attempt {attempt}/{max_attempts})\n\nArtifact `{}` (`{}`) frozen for Phase 4B Mechanical, PCB, and Software agents.",
+                                icd_artifact.logical_name,
+                                icd_artifact.blake3_hash.as_str()
+                            ),
+                            model_id: Some(model_id),
+                            token_usage: Some(call_usage),
+                            tool_calls_json: Some(transparency),
+                        })
+                        .await?;
+                    let _ = self
+                        .store
+                        .update_thread_status(thread_id, ThreadStatus::AwaitingApproval)
+                        .await?;
+
+                    return Ok(Stage4IcdResult {
+                        icd_json: icd_candidate,
+                        icd_artifact,
+                        verification: outcome.verification,
+                        attempts: attempt,
+                        total_usage,
+                    });
+                }
+                Err(err_payload) => {
+                    self.emit_stage4_event(Stage4AttemptEvent {
+                        attempt,
+                        max_attempts,
+                        domain: Domain::System,
+                        server_name: self.config.sw_mcp_server.clone(),
+                        tool_name: "sw_validate_icd_and_openapi".to_owned(),
+                        succeeded: false,
+                        error_code: Some(err_payload.error_code.clone()),
+                        message: err_payload.message.clone(),
+                        duration_ms: err_payload.duration_ms,
+                    });
+                    let tb = json!([
+                        assembled.to_transparency_block(),
+                        {
+                            "kind": "tool_stdout",
+                            "title": format!("Phase 4A ICD error [attempt {attempt}/{max_attempts}]: {}", err_payload.error_code),
+                            "body": format!("{}\n{}", err_payload.message, err_payload.traceback),
+                        }
+                    ]);
+                    let _ = self
+                        .store
+                        .append_message(StageMessageWrite {
+                            thread_id,
+                            role: MessageRole::Tool,
+                            content: format!(
+                                "Attempt {attempt}/{max_attempts} failed [{}]: {}",
+                                err_payload.error_code, err_payload.message
+                            ),
+                            model_id: Some(model_id),
+                            token_usage: Some(call_usage),
+                            tool_calls_json: Some(tb),
+                        })
+                        .await?;
+
+                    if !err_payload.is_retryable() {
+                        return Err(OrchestratorError::NonRetryableMcpError {
+                            server: self.config.sw_mcp_server.clone(),
+                            tool: "sw_validate_icd_and_openapi".to_owned(),
+                            error_code: err_payload.error_code,
+                            message: err_payload.message,
+                        });
+                    }
+                    if attempt >= max_attempts {
+                        return Err(OrchestratorError::Mcp {
+                            server: self.config.sw_mcp_server.clone(),
+                            tool: "sw_validate_icd_and_openapi".to_owned(),
+                            message: format!(
+                                "Phase 4A ICD validation failed after {max_attempts} attempts: {}",
+                                err_payload.message
+                            ),
+                        });
+                    }
+                    last_error = Some(err_payload);
+                }
+            }
+        }
+
+        unreachable!("loop returns on success or final failure")
+    }
+
+    /// Phase 4B: Generates and compiles a Stage 4 specialist domain (`Mechanical`, `Pcb`, or `Software`)
+    /// strictly coupled to the frozen Phase 4A `CrossDomainIcdV2`, with bounded self-repair (max 4 retries).
+    pub async fn run_stage4_domain(
+        &self,
+        iteration_id: IterationId,
+        thread_id: ThreadId,
+        domain: Domain,
+        revision_feedback: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<Stage4DomainResult, OrchestratorError> {
+        if !Domain::SPECIALIST_DOMAINS.contains(&domain) {
+            return Err(OrchestratorError::ParseOutput {
+                stage: Stage::DomainEngineering,
+                message: format!("domain `{domain}` is not a Stage 4B specialist domain"),
+            });
+        }
+
+        let (project, iteration) = self
+            .load_mutable_iteration(iteration_id, Stage::DomainEngineering)
+            .await?;
+        let locked_icd_json = self.load_locked_phase4a_icd(iteration_id).await?;
+        let decisions = self
+            .store
+            .active_decisions_at_stage(iteration_id, Stage::DomainEngineering)
+            .await?;
+        let stage3: Stage3FeasibilityOutput = self
+            .load_latest_stage_json(
+                iteration_id,
+                Stage::Feasibility,
+                &ArtifactKind::FeasibilityReport,
+            )
+            .await?;
+
+        let max_attempts = 1 + self.config.effective_stage4_max_retries();
+        let mut total_usage = TokenUsage {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            cost_usd: None,
+        };
+
+        let mut logical_name = format!("stage4_{}", domain.as_str());
+        let mut mech_or_pcb_source = String::new();
+        let mut sw_draft: Option<Stage4SoftwareOutput> = None;
+        let mut last_failed_sw_tool = String::new();
+        let mut last_error: Option<McpToolErrorPayload> = None;
+
+        for attempt in 1..=max_attempts {
+            if cancel.is_cancelled() {
+                return Err(OrchestratorError::Cancelled);
+            }
+
+            let (assembled, model_id, call_usage) = if attempt == 1 {
+                match domain {
+                    Domain::Mechanical => {
+                        let assembled = self.assembler.assemble(&StageContextInput {
+                            project_name: project.name.clone(),
+                            project_description: project.description.clone(),
+                            iteration_version_tag: iteration.version_tag.clone(),
+                            target_stage: Stage::DomainEngineering,
+                            ledger_decisions: decisions.clone(),
+                            approved_outputs: ApprovedUpstreamOutputs {
+                                stage3_feasibility: Some(stage3.clone()),
+                                ..ApprovedUpstreamOutputs::default()
+                            },
+                            stage_input: CurrentStageInput::Stage4Mechanical {
+                                locked_icd_json: locked_icd_json.clone(),
+                                revision_feedback: revision_feedback.clone(),
+                            },
+                        })?;
+                        let resp = self
+                            .invoke_structured::<Stage4MechanicalOutput>(
+                                iteration_id,
+                                thread_id,
+                                Stage::DomainEngineering,
+                                Domain::Mechanical,
+                                StageLlmTaskHint::ParametricCadCodegen,
+                                &assembled,
+                                cancel.clone(),
+                            )
+                            .await?;
+                        logical_name = resp.output.logical_name;
+                        mech_or_pcb_source = resp.output.source_code;
+                        (assembled, resp.model_id, resp.usage)
+                    }
+                    Domain::Pcb => {
+                        let assembled = self.assembler.assemble(&StageContextInput {
+                            project_name: project.name.clone(),
+                            project_description: project.description.clone(),
+                            iteration_version_tag: iteration.version_tag.clone(),
+                            target_stage: Stage::DomainEngineering,
+                            ledger_decisions: decisions.clone(),
+                            approved_outputs: ApprovedUpstreamOutputs {
+                                stage3_feasibility: Some(stage3.clone()),
+                                ..ApprovedUpstreamOutputs::default()
+                            },
+                            stage_input: CurrentStageInput::Stage4Pcb {
+                                locked_icd_json: locked_icd_json.clone(),
+                                revision_feedback: revision_feedback.clone(),
+                            },
+                        })?;
+                        let resp = self
+                            .invoke_structured::<Stage4PcbOutput>(
+                                iteration_id,
+                                thread_id,
+                                Stage::DomainEngineering,
+                                Domain::Pcb,
+                                StageLlmTaskHint::ParametricPcbCodegen,
+                                &assembled,
+                                cancel.clone(),
+                            )
+                            .await?;
+                        logical_name = resp.output.logical_name;
+                        mech_or_pcb_source = resp.output.source_code;
+                        (assembled, resp.model_id, resp.usage)
+                    }
+                    Domain::Software => {
+                        let assembled = self.assembler.assemble(&StageContextInput {
+                            project_name: project.name.clone(),
+                            project_description: project.description.clone(),
+                            iteration_version_tag: iteration.version_tag.clone(),
+                            target_stage: Stage::DomainEngineering,
+                            ledger_decisions: decisions.clone(),
+                            approved_outputs: ApprovedUpstreamOutputs {
+                                stage3_feasibility: Some(stage3.clone()),
+                                ..ApprovedUpstreamOutputs::default()
+                            },
+                            stage_input: CurrentStageInput::Stage4Software {
+                                locked_icd_json: locked_icd_json.clone(),
+                                revision_feedback: revision_feedback.clone(),
+                            },
+                        })?;
+                        let resp = self
+                            .invoke_structured::<Stage4SoftwareOutput>(
+                                iteration_id,
+                                thread_id,
+                                Stage::DomainEngineering,
+                                Domain::Software,
+                                StageLlmTaskHint::SoftwareArchitecture,
+                                &assembled,
+                                cancel.clone(),
+                            )
+                            .await?;
+                        logical_name = resp.output.logical_name.clone();
+                        sw_draft = Some(resp.output);
+                        (assembled, resp.model_id, resp.usage)
+                    }
+                    Domain::System => unreachable!(),
+                }
+            } else {
+                let err = last_error.clone().ok_or_else(|| OrchestratorError::ParseOutput {
+                    stage: Stage::DomainEngineering,
+                    message: "missing compiler error for repair".to_owned(),
+                })?;
+                let prev_src = match domain {
+                    Domain::Mechanical | Domain::Pcb => mech_or_pcb_source.clone(),
+                    Domain::Software => {
+                        let sw = sw_draft.as_ref().expect("software draft set on attempt 1");
+                        if last_failed_sw_tool == "sw_render_diagram_svg" {
+                            sw.diagram_dot.clone()
+                        } else if last_failed_sw_tool == "sw_validate_icd_and_openapi" {
+                            sw.openapi_yaml.clone().unwrap_or_else(|| {
+                                serde_json::to_string_pretty(sw).unwrap_or_default()
+                            })
+                        } else {
+                            serde_json::to_string_pretty(sw).unwrap_or_default()
+                        }
+                    }
+                    Domain::System => unreachable!(),
+                };
+                let assembled = self.assembler.assemble(&StageContextInput {
+                    project_name: project.name.clone(),
+                    project_description: project.description.clone(),
+                    iteration_version_tag: iteration.version_tag.clone(),
+                    target_stage: Stage::DomainEngineering,
+                    ledger_decisions: decisions.clone(),
+                    approved_outputs: ApprovedUpstreamOutputs::default(),
+                    stage_input: CurrentStageInput::Stage4Repair {
+                        domain,
+                        previous_source: prev_src,
+                        error: err,
+                        locked_icd_json: Some(locked_icd_json.clone()),
+                    },
+                })?;
+                let repair_resp = self
+                    .invoke_structured::<Stage4RepairOutput>(
+                        iteration_id,
+                        thread_id,
+                        Stage::DomainEngineering,
+                        domain,
+                        StageLlmTaskHint::ParametricRepair,
+                        &assembled,
+                        cancel.clone(),
+                    )
+                    .await?;
+                match domain {
+                    Domain::Mechanical | Domain::Pcb => {
+                        mech_or_pcb_source = repair_resp.output.updated_content;
+                    }
+                    Domain::Software => {
+                        if let Ok(full_sw) = serde_json::from_str::<Stage4SoftwareOutput>(
+                            &repair_resp.output.updated_content,
+                        ) {
+                            logical_name = full_sw.logical_name.clone();
+                            sw_draft = Some(full_sw);
+                        } else if let Some(sw) = sw_draft.as_mut() {
+                            if last_failed_sw_tool == "sw_render_diagram_svg" {
+                                sw.diagram_dot = repair_resp.output.updated_content;
+                            } else if last_failed_sw_tool == "sw_validate_icd_and_openapi" {
+                                sw.openapi_yaml = Some(repair_resp.output.updated_content);
+                            }
+                        }
+                    }
+                    Domain::System => unreachable!(),
+                }
+                (assembled, repair_resp.model_id, repair_resp.usage)
+            };
+
+            total_usage = sum_usage(&total_usage, &call_usage);
+
+            // Persist current parametric source artifact in CAS before compilation.
+            let source_art = match domain {
+                Domain::Mechanical => {
+                    self.store
+                        .store_artifact_bytes(StageArtifactWrite {
+                            iteration_id,
+                            stage: Stage::DomainEngineering,
+                            domain: Domain::Mechanical,
+                            kind: ArtifactKind::CadScript,
+                            logical_name: format!("{logical_name}.py"),
+                            file_path: format!("stage4/mechanical/{logical_name}.py"),
+                            bytes: mech_or_pcb_source.as_bytes().to_vec(),
+                            mime_type: Some("text/x-python".to_owned()),
+                            metadata_json: json!({ "attempt": attempt, "compile_passed": false }),
+                        })
+                        .await?
+                }
+                Domain::Pcb => {
+                    self.store
+                        .store_artifact_bytes(StageArtifactWrite {
+                            iteration_id,
+                            stage: Stage::DomainEngineering,
+                            domain: Domain::Pcb,
+                            kind: ArtifactKind::PcbScript,
+                            logical_name: format!("{logical_name}.py"),
+                            file_path: format!("stage4/pcb/{logical_name}.py"),
+                            bytes: mech_or_pcb_source.as_bytes().to_vec(),
+                            mime_type: Some("text/x-python".to_owned()),
+                            metadata_json: json!({ "attempt": attempt, "compile_passed": false }),
+                        })
+                        .await?
+                }
+                Domain::Software => {
+                    let sw = sw_draft.as_ref().expect("software draft populated");
+                    let bytes = serde_json::to_vec_pretty(sw).unwrap_or_default();
+                    self.store
+                        .store_artifact_bytes(StageArtifactWrite {
+                            iteration_id,
+                            stage: Stage::DomainEngineering,
+                            domain: Domain::Software,
+                            kind: ArtifactKind::SwSpec,
+                            logical_name: format!("{logical_name}_draft.json"),
+                            file_path: format!("stage4/software/{logical_name}_draft.json"),
+                            bytes,
+                            mime_type: Some("application/json".to_owned()),
+                            metadata_json: json!({ "attempt": attempt, "compile_passed": false }),
+                        })
+                        .await?
+                }
+                Domain::System => unreachable!(),
+            };
+
+            let compile_step: Stage4CompileStepResult = match domain {
+                Domain::Mechanical => {
+                    let res = compile_and_ingest(
+                        self.store.as_ref(),
+                        self.mcp.as_ref(),
+                        CompileAndIngestRequest {
+                            iteration_id,
+                            stage: Stage::DomainEngineering,
+                            domain: Domain::Mechanical,
+                            thread_id,
+                            server_name: self.config.cad_mcp_server.clone(),
+                            tool_name: "cad_compile_parametric".to_owned(),
+                            arguments: json!({
+                                "source_code": mech_or_pcb_source,
+                                "engine": "cadquery",
+                                "logical_name": logical_name,
+                                "export_formats": ["step", "stl", "3mf", "glb"],
+                                "icd_json": locked_icd_json,
+                                "timeout_ms": self.config.stage4_tool_timeout_ms,
+                            }),
+                            timeout_ms: Some(self.config.stage4_tool_timeout_ms),
+                            fallback_verification_artifact_id: Some(source_art.id),
+                            verification_tier: crate::models::CriticalityTier::Tier1Heuristic,
+                        },
+                        cancel.clone(),
+                    )
+                    .await?;
+                    match res {
+                        Ok(o) => {
+                            let blocks = vec![
+                                assembled.to_transparency_block(),
+                                json!({
+                                    "kind": "mcp_jsonrpc",
+                                    "title": format!("MCP {}/cad_compile_parametric [attempt {attempt}/{max_attempts}] ({} ms)", self.config.cad_mcp_server, o.duration_ms),
+                                    "body": format!("REQUEST:\n{}\n\nRESPONSE:\n{}", o.raw_request_json, o.raw_response_json),
+                                }),
+                            ];
+                            Ok((
+                                o.ingested_artifacts,
+                                o.primary_viewport_artifact,
+                                o.verification,
+                                blocks,
+                                o.duration_ms,
+                                "cad_compile_parametric".to_owned(),
+                            ))
+                        }
+                        Err(e) => Err((
+                            self.config.cad_mcp_server.clone(),
+                            "cad_compile_parametric".to_owned(),
+                            e,
+                        )),
+                    }
+                }
+                Domain::Pcb => {
+                    let res = compile_and_ingest(
+                        self.store.as_ref(),
+                        self.mcp.as_ref(),
+                        CompileAndIngestRequest {
+                            iteration_id,
+                            stage: Stage::DomainEngineering,
+                            domain: Domain::Pcb,
+                            thread_id,
+                            server_name: self.config.eda_mcp_server.clone(),
+                            tool_name: "eda_compile_board".to_owned(),
+                            arguments: json!({
+                                "source_code": mech_or_pcb_source,
+                                "source_format": "py_kicad",
+                                "logical_name": logical_name,
+                                "run_erc_drc": true,
+                                "export_fab": true,
+                                "fail_on_drc_errors": true,
+                                "icd_json": locked_icd_json,
+                                "timeout_ms": self.config.stage4_tool_timeout_ms,
+                            }),
+                            timeout_ms: Some(self.config.stage4_tool_timeout_ms),
+                            fallback_verification_artifact_id: Some(source_art.id),
+                            verification_tier: crate::models::CriticalityTier::Tier1Heuristic,
+                        },
+                        cancel.clone(),
+                    )
+                    .await?;
+                    match res {
+                        Ok(o) => {
+                            let blocks = vec![
+                                assembled.to_transparency_block(),
+                                json!({
+                                    "kind": "mcp_jsonrpc",
+                                    "title": format!("MCP {}/eda_compile_board [attempt {attempt}/{max_attempts}] ({} ms)", self.config.eda_mcp_server, o.duration_ms),
+                                    "body": format!("REQUEST:\n{}\n\nRESPONSE:\n{}", o.raw_request_json, o.raw_response_json),
+                                }),
+                            ];
+                            Ok((
+                                o.ingested_artifacts,
+                                o.primary_viewport_artifact,
+                                o.verification,
+                                blocks,
+                                o.duration_ms,
+                                "eda_compile_board".to_owned(),
+                            ))
+                        }
+                        Err(e) => Err((
+                            self.config.eda_mcp_server.clone(),
+                            "eda_compile_board".to_owned(),
+                            e,
+                        )),
+                    }
+                }
+                Domain::Software => {
+                    let sw = sw_draft.as_ref().expect("software draft set");
+                    let mut all_ingested = Vec::new();
+                    let mut blocks = vec![assembled.to_transparency_block()];
+                    let mut total_ms = 0u64;
+                    let mut sw_err: Option<(String, String, McpToolErrorPayload)> = None;
+                    let mut primary_vp: Option<Artifact> = None;
+                    let mut last_verif: Option<crate::models::Verification> = None;
+
+                    if let Some(openapi) = &sw.openapi_yaml {
+                        match compile_and_ingest(
+                            self.store.as_ref(),
+                            self.mcp.as_ref(),
+                            CompileAndIngestRequest {
+                                iteration_id,
+                                stage: Stage::DomainEngineering,
+                                domain: Domain::Software,
+                                thread_id,
+                                server_name: self.config.sw_mcp_server.clone(),
+                                tool_name: "sw_validate_icd_and_openapi".to_owned(),
+                                arguments: json!({
+                                    "icd_json": locked_icd_json,
+                                    "openapi_yaml": openapi,
+                                }),
+                                timeout_ms: Some(self.config.stage4_tool_timeout_ms),
+                                fallback_verification_artifact_id: Some(source_art.id),
+                                verification_tier: crate::models::CriticalityTier::Tier1Heuristic,
+                            },
+                            cancel.clone(),
+                        )
+                        .await?
+                        {
+                            Ok(o) => {
+                                total_ms += o.duration_ms;
+                                all_ingested.extend(o.ingested_artifacts);
+                                last_verif = o.verification;
+                                blocks.push(json!({
+                                    "kind": "mcp_jsonrpc",
+                                    "title": format!("MCP {}/sw_validate_icd_and_openapi ({} ms)", self.config.sw_mcp_server, o.duration_ms),
+                                    "body": format!("REQUEST:\n{}\n\nRESPONSE:\n{}", o.raw_request_json, o.raw_response_json),
+                                }));
+                            }
+                            Err(e) => {
+                                sw_err = Some((
+                                    self.config.sw_mcp_server.clone(),
+                                    "sw_validate_icd_and_openapi".to_owned(),
+                                    e,
+                                ));
+                            }
+                        }
+                    }
+
+                    if sw_err.is_none() {
+                        match compile_and_ingest(
+                            self.store.as_ref(),
+                            self.mcp.as_ref(),
+                            CompileAndIngestRequest {
+                                iteration_id,
+                                stage: Stage::DomainEngineering,
+                                domain: Domain::Software,
+                                thread_id,
+                                server_name: self.config.sw_mcp_server.clone(),
+                                tool_name: "sw_render_diagram_svg".to_owned(),
+                                arguments: json!({
+                                    "source": sw.diagram_dot,
+                                    "format": "dot",
+                                    "logical_name": format!("{logical_name}_arch"),
+                                    "theme": "dark",
+                                }),
+                                timeout_ms: Some(self.config.stage4_tool_timeout_ms),
+                                fallback_verification_artifact_id: Some(source_art.id),
+                                verification_tier: crate::models::CriticalityTier::Tier1Heuristic,
+                            },
+                            cancel.clone(),
+                        )
+                        .await?
+                        {
+                            Ok(o) => {
+                                total_ms += o.duration_ms;
+                                if o.primary_viewport_artifact.is_some() {
+                                    primary_vp = o.primary_viewport_artifact;
+                                }
+                                all_ingested.extend(o.ingested_artifacts);
+                                last_verif = o.verification;
+                                blocks.push(json!({
+                                    "kind": "mcp_jsonrpc",
+                                    "title": format!("MCP {}/sw_render_diagram_svg ({} ms)", self.config.sw_mcp_server, o.duration_ms),
+                                    "body": format!("REQUEST:\n{}\n\nRESPONSE:\n{}", o.raw_request_json, o.raw_response_json),
+                                }));
+                            }
+                            Err(e) => {
+                                sw_err = Some((
+                                    self.config.sw_mcp_server.clone(),
+                                    "sw_render_diagram_svg".to_owned(),
+                                    e,
+                                ));
+                            }
+                        }
+                    }
+
+                    if sw_err.is_none() {
+                        match compile_and_ingest(
+                            self.store.as_ref(),
+                            self.mcp.as_ref(),
+                            CompileAndIngestRequest {
+                                iteration_id,
+                                stage: Stage::DomainEngineering,
+                                domain: Domain::Software,
+                                thread_id,
+                                server_name: self.config.sw_mcp_server.clone(),
+                                tool_name: "sw_generate_scaffold".to_owned(),
+                                arguments: json!({
+                                    "logical_name": sw.logical_name,
+                                    "target_stack": sw.target_stack,
+                                    "sw_spec_json": sw.sw_spec_json,
+                                    "icd_json": locked_icd_json,
+                                    "openapi_yaml": sw.openapi_yaml,
+                                }),
+                                timeout_ms: Some(self.config.stage4_tool_timeout_ms),
+                                fallback_verification_artifact_id: Some(source_art.id),
+                                verification_tier: crate::models::CriticalityTier::Tier1Heuristic,
+                            },
+                            cancel.clone(),
+                        )
+                        .await?
+                        {
+                            Ok(o) => {
+                                total_ms += o.duration_ms;
+                                all_ingested.extend(o.ingested_artifacts);
+                                last_verif = o.verification;
+                                blocks.push(json!({
+                                    "kind": "mcp_jsonrpc",
+                                    "title": format!("MCP {}/sw_generate_scaffold ({} ms)", self.config.sw_mcp_server, o.duration_ms),
+                                    "body": format!("REQUEST:\n{}\n\nRESPONSE:\n{}", o.raw_request_json, o.raw_response_json),
+                                }));
+                            }
+                            Err(e) => {
+                                sw_err = Some((
+                                    self.config.sw_mcp_server.clone(),
+                                    "sw_generate_scaffold".to_owned(),
+                                    e,
+                                ));
+                            }
+                        }
+                    }
+
+                    if let Some(err_tuple) = sw_err {
+                        Err(err_tuple)
+                    } else {
+                        Ok((
+                            all_ingested,
+                            primary_vp,
+                            last_verif,
+                            blocks,
+                            total_ms,
+                            "sw_generate_scaffold".to_owned(),
+                        ))
+                    }
+                }
+                Domain::System => unreachable!(),
+            };
+
+            match compile_step {
+                Ok((ingested, primary_vp, verification, blocks, duration_ms, tool_name)) => {
+                    self.emit_stage4_event(Stage4AttemptEvent {
+                        attempt,
+                        max_attempts,
+                        domain,
+                        server_name: self.server_name_for_domain(domain).to_owned(),
+                        tool_name,
+                        succeeded: true,
+                        error_code: None,
+                        message: format!(
+                            "Stage 4B {} compiled & verified on attempt {attempt}/{max_attempts}",
+                            domain.as_str()
+                        ),
+                        duration_ms,
+                    });
+                    let _ = self
+                        .store
+                        .append_message(StageMessageWrite {
+                            thread_id,
+                            role: MessageRole::Assistant,
+                            content: format!(
+                                "### Stage 4B ({}) Compiled & Verified (attempt {attempt}/{max_attempts})\n\nProduced {} artifact(s) coupled to locked `CrossDomainIcdV2`.",
+                                domain.as_str(),
+                                ingested.len()
+                            ),
+                            model_id: Some(model_id),
+                            token_usage: Some(call_usage),
+                            tool_calls_json: Some(Value::Array(blocks)),
+                        })
+                        .await?;
+                    let _ = self
+                        .store
+                        .update_thread_status(thread_id, ThreadStatus::AwaitingApproval)
+                        .await?;
+
+                    return Ok(Stage4DomainResult {
+                        domain,
+                        compile_passed: true,
+                        source_artifact: source_art,
+                        compiled_artifacts: ingested,
+                        primary_viewport_artifact: primary_vp,
+                        verification,
+                        last_error: None,
+                        attempts: attempt,
+                        total_usage,
+                    });
+                }
+                Err((server_name, tool_name, err_payload)) => {
+                    last_failed_sw_tool = tool_name.clone();
+                    self.emit_stage4_event(Stage4AttemptEvent {
+                        attempt,
+                        max_attempts,
+                        domain,
+                        server_name: server_name.clone(),
+                        tool_name: tool_name.clone(),
+                        succeeded: false,
+                        error_code: Some(err_payload.error_code.clone()),
+                        message: err_payload.message.clone(),
+                        duration_ms: err_payload.duration_ms,
+                    });
+                    let blocks = json!([
+                        assembled.to_transparency_block(),
+                        {
+                            "kind": "tool_stdout",
+                            "title": format!("{server_name}/{tool_name} [attempt {attempt}/{max_attempts}]: {}", err_payload.error_code),
+                            "body": format!("{}\n{}", err_payload.message, err_payload.traceback),
+                        }
+                    ]);
+                    let _ = self
+                        .store
+                        .append_message(StageMessageWrite {
+                            thread_id,
+                            role: MessageRole::Tool,
+                            content: format!(
+                                "Attempt {attempt}/{max_attempts} failed [{}]: {}",
+                                err_payload.error_code, err_payload.message
+                            ),
+                            model_id: Some(model_id),
+                            token_usage: Some(call_usage),
+                            tool_calls_json: Some(blocks),
+                        })
+                        .await?;
+
+                    if !err_payload.is_retryable() {
+                        let _ = self
+                            .store
+                            .record_verification(StageVerificationWrite {
+                                artifact_id: source_art.id,
+                                tier: crate::models::CriticalityTier::Tier1Heuristic,
+                                status: crate::models::VerificationStatus::Failed,
+                                metrics_json: serde_json::to_value(&err_payload).unwrap_or(Value::Null),
+                                report_md: format!(
+                                    "Aborted at attempt {attempt}/{max_attempts} (non-retryable `{}`): {}",
+                                    err_payload.error_code, err_payload.message
+                                ),
+                            })
+                            .await?;
+                        let _ = self
+                            .store
+                            .update_thread_status(thread_id, ThreadStatus::Open)
+                            .await?;
+                        return Err(OrchestratorError::NonRetryableMcpError {
+                            server: server_name,
+                            tool: tool_name,
+                            error_code: err_payload.error_code,
+                            message: err_payload.message,
+                        });
+                    }
+
+                    if attempt >= max_attempts {
+                        let final_source_art = self
+                            .store
+                            .store_artifact_bytes(StageArtifactWrite {
+                                iteration_id,
+                                stage: Stage::DomainEngineering,
+                                domain,
+                                kind: source_art.kind.clone(),
+                                logical_name: source_art.logical_name.clone(),
+                                file_path: source_art.file_path.clone(),
+                                bytes: self.store.read_cas_bytes(&source_art.blake3_hash).await?,
+                                mime_type: None,
+                                metadata_json: json!({
+                                    "attempt": attempt,
+                                    "compile_passed": false,
+                                    "last_error": err_payload,
+                                }),
+                            })
+                            .await?;
+                        let failed_verif = self
+                            .store
+                            .record_verification(StageVerificationWrite {
+                                artifact_id: final_source_art.id,
+                                tier: crate::models::CriticalityTier::Tier1Heuristic,
+                                status: crate::models::VerificationStatus::Failed,
+                                metrics_json: serde_json::to_value(&err_payload).unwrap_or(Value::Null),
+                                report_md: format!(
+                                    "Exhausted {max_attempts} attempt(s) [`{}`]: {}",
+                                    err_payload.error_code, err_payload.message
+                                ),
+                            })
+                            .await?;
+                        let _ = self
+                            .store
+                            .update_thread_status(thread_id, ThreadStatus::Open)
+                            .await?;
+                        return Ok(Stage4DomainResult {
+                            domain,
+                            compile_passed: false,
+                            source_artifact: final_source_art,
+                            compiled_artifacts: Vec::new(),
+                            primary_viewport_artifact: None,
+                            verification: Some(failed_verif),
+                            last_error: Some(err_payload),
+                            attempts: attempt,
+                            total_usage,
+                        });
+                    }
+                    last_error = Some(err_payload);
+                }
+            }
+        }
+
+        unreachable!("loop returns on success, abort, or exhaustion")
+    }
+
+    async fn load_locked_phase4a_icd(
+        &self,
+        iteration_id: IterationId,
+    ) -> Result<Value, OrchestratorError> {
+        let artifacts = self
+            .store
+            .list_artifacts_for_iteration(iteration_id, Some(Stage::DomainEngineering))
+            .await?;
+        let icd_art = artifacts
+            .iter()
+            .rev()
+            .find(|a| a.domain == Domain::System && a.kind == ArtifactKind::IcdJson)
+            .ok_or(OrchestratorError::MissingStageArtifact {
+                stage: Stage::DomainEngineering,
+                kind: ArtifactKind::IcdJson,
+            })?;
+        let bytes = self.store.read_cas_bytes(&icd_art.blake3_hash).await?;
+        serde_json::from_slice(&bytes).map_err(|err| OrchestratorError::ParseOutput {
+            stage: Stage::DomainEngineering,
+            message: format!("failed parsing locked Phase 4A CrossDomainIcdV2: {err}"),
+        })
+    }
+
+    fn emit_stage4_event(&self, event: Stage4AttemptEvent) {
+        if let Some(sink) = &self.stage4_event_sink {
+            sink(event);
+        }
+    }
+
+    fn server_name_for_domain(&self, domain: Domain) -> &str {
+        match domain {
+            Domain::Mechanical => &self.config.cad_mcp_server,
+            Domain::Pcb => &self.config.eda_mcp_server,
+            Domain::Software | Domain::System => &self.config.sw_mcp_server,
+        }
     }
 
     // =========================================================================
@@ -1319,6 +2439,18 @@ where
         }
     }
 }
+
+type Stage4CompileStepResult = Result<
+    (
+        Vec<Artifact>,
+        Option<Artifact>,
+        Option<crate::models::Verification>,
+        Vec<Value>,
+        u64,
+        String,
+    ),
+    (String, String, McpToolErrorPayload),
+>;
 
 struct TypedLlmOutcome<T> {
     output: T,

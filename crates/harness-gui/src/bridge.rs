@@ -10,7 +10,7 @@
 //!   bounded `LogRingBuffer` (`parking_lot::Mutex` with `try_lock()` on UI thread) for solver logs.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -18,15 +18,16 @@ use std::thread::JoinHandle;
 use chrono::{DateTime, Utc};
 use crossbeam_queue::ArrayQueue;
 use harness_core::{
-    Artifact, ArtifactId, ArtifactKind, Blake3Hash, ContextAssembler, Decision, Domain, Iteration,
-    IterationId, IterationStatus, Message, MessageId, MessageRole, OrchestratorError,
-    PromptRegistry, Project, ProjectId, Stage, Stage0IntakeOutput, Stage1PriorArtOutput,
-    Stage2TradeoffsOutput, Stage3FeasibilityOutput, StageFsm, StageGateApproval, StageGateContext,
-    StageGateOutcome, StageLlmPort, StageLlmRequest, StageLlmResponse, StageMcpCall, StageMcpPort,
-    StageMcpResult, StageOrchestrator, StageOrchestratorConfig, Thread, ThreadId, TokenUsage,
-    TransitionOutcome, Verification,
+    compile_and_ingest, Artifact, ArtifactId, ArtifactKind, Blake3Hash, CompileAndIngestRequest,
+    ContextAssembler, CriticalityTier, Decision, Domain, Iteration, IterationId, IterationStatus,
+    Message, MessageId, MessageRole, OrchestratorError, PromptRegistry, Project, ProjectId, Stage,
+    Stage0IntakeOutput, Stage1PriorArtOutput, Stage2TradeoffsOutput, Stage3FeasibilityOutput,
+    StageFsm, StageGateApproval, StageGateContext, StageGateOutcome, StageLlmPort,
+    StageLlmRequest, StageLlmResponse, StageMcpCall, StageMcpPort, StageMcpResult,
+    StageOrchestrator, StageOrchestratorConfig, Thread, ThreadId, TokenUsage, TransitionOutcome,
+    Verification, VerificationStatus,
 };
-use harness_store::{HarnessStore, NewArtifactBytes, NewDecision, NewMessage};
+use harness_store::{HarnessStore, NewArtifactBytes, NewDecision, NewMessage, NewVerification};
 use parking_lot::Mutex;
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
@@ -41,11 +42,12 @@ pub const TOKEN_DELTA_CAPACITY: usize = 4_096;
 /// Maximum number of log lines retained in the bounded solver/verification ring buffer.
 pub const LOG_RING_CAPACITY: usize = 10_000;
 
-/// Optional WP3/WP5 orchestration dependencies supplied to [`RuntimeBridge::spawn_with_orchestrator`].
+/// Optional WP3/WP5/WP6 orchestration dependencies supplied to [`RuntimeBridge::spawn_with_orchestrator`].
 #[derive(Clone)]
 pub struct OrchestrationPorts {
     pub llm: Arc<dyn StageLlmPort>,
     pub mcp: Arc<dyn StageMcpPort>,
+    pub mcp_host: Option<Arc<dyn harness_mcp::McpHost>>,
     pub prompt_registry: PromptRegistry,
     pub orchestrator_config: StageOrchestratorConfig,
 }
@@ -62,11 +64,104 @@ impl OrchestrationPorts {
     ) -> Self {
         Self {
             llm: Arc::new(harness_llm::LlmRouterStageAdapter::new(router)),
-            mcp: Arc::new(harness_mcp::McpHostStageAdapter::new(mcp_host)),
+            mcp: Arc::new(harness_mcp::McpHostStageAdapter::new(Arc::clone(&mcp_host))),
+            mcp_host: Some(mcp_host),
             prompt_registry,
             orchestrator_config,
         }
     }
+
+    /// Production desktop bootstrap registering default WP6 `cad`, `eda`, and `sw` MCP servers
+    /// (preserving any explicit custom overrides) so Bottom Dock live-edit recompile works out of
+    /// the box without configuring an external LLM provider first.
+    pub fn default_wp6_desktop(
+        workspace_root: &Path,
+        custom_config_path: Option<&Path>,
+    ) -> Result<Self, String> {
+        let cfg = load_default_wp6_mcp_config(workspace_root, custom_config_path)
+            .map_err(|e| format!("failed loading WP6 MCP config: {e}"))?;
+        let supervisor: Arc<dyn harness_mcp::McpHost> = Arc::new(
+            harness_mcp::McpSupervisor::new(cfg)
+                .map_err(|e| format!("failed creating WP6 McpSupervisor: {e}"))?,
+        );
+        Ok(Self {
+            llm: Arc::new(UnconfiguredPort),
+            mcp: Arc::new(harness_mcp::McpHostStageAdapter::new(Arc::clone(&supervisor))),
+            mcp_host: Some(supervisor),
+            prompt_registry: PromptRegistry::bundled_v1(),
+            orchestrator_config: StageOrchestratorConfig::default(),
+        })
+    }
+}
+
+/// Resolves the workspace/application root containing `mcp-servers/cad`, without hardcoded
+/// developer home paths. Checks `VEDI_WORKSPACE_ROOT` / `HARNESS_WORKSPACE_ROOT`, then walks
+/// ancestors of `current_dir()` and `current_exe()`, falling back to `current_dir()`.
+#[must_use]
+pub fn resolve_workspace_root() -> PathBuf {
+    for var in ["VEDI_WORKSPACE_ROOT", "HARNESS_WORKSPACE_ROOT"] {
+        if let Some(raw) = std::env::var_os(var) {
+            let p = PathBuf::from(raw);
+            if !p.as_os_str().is_empty() {
+                return p;
+            }
+        }
+    }
+
+    let mut seeds = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        seeds.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            seeds.push(parent.to_path_buf());
+        }
+    }
+
+    for seed in &seeds {
+        for ancestor in seed.ancestors() {
+            if ancestor.join("mcp-servers").join("cad").is_dir() {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+
+    seeds.into_iter().next().unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Loads an optional TOML/JSON MCP config (explicit `custom_config_path` or `HARNESS_MCP_CONFIG`)
+/// and fills in workspace-relative WP6 defaults (`cad`, `eda`, `sw`) via `McpConfig::with_wp6_servers`
+/// for any server not explicitly overridden.
+pub fn load_default_wp6_mcp_config(
+    workspace_root: &Path,
+    custom_config_path: Option<&Path>,
+) -> harness_mcp::McpResult<harness_mcp::McpConfig> {
+    let env_path = std::env::var_os("HARNESS_MCP_CONFIG").map(PathBuf::from);
+    let effective_path = custom_config_path.or(env_path.as_deref());
+
+    let base = if let Some(path) = effective_path {
+        let raw = std::fs::read_to_string(path).map_err(|err| {
+            harness_mcp::McpError::Config(format!(
+                "failed reading custom MCP config `{}`: {err}",
+                path.display()
+            ))
+        })?;
+        let is_json = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        if is_json {
+            harness_mcp::McpConfig::from_json_str(&raw)?
+        } else {
+            harness_mcp::McpConfig::from_toml_str(&raw)?
+        }
+    } else {
+        harness_mcp::McpConfig::default()
+    };
+
+    let merged = base.with_wp6_servers(workspace_root);
+    merged.validate()?;
+    Ok(merged)
 }
 
 /// Dyn-object wrapper implementing [`StageLlmPort`] for `Arc<dyn StageLlmPort>`.
@@ -677,6 +772,8 @@ struct BackendState {
     store: Arc<HarnessStore>,
     orchestrator: Option<Arc<StageOrchestrator<HarnessStore, DynLlmPort, DynMcpPort>>>,
     gate_orchestrator: StageOrchestrator<HarnessStore, UnconfiguredPort, UnconfiguredPort>,
+    mcp_host: Option<Arc<dyn harness_mcp::McpHost>>,
+    mcp_health: Vec<McpServerHealth>,
     active_cancel: Option<CancellationToken>,
     is_stage_running: bool,
     revision: u64,
@@ -735,6 +832,7 @@ async fn run_backend_loop(
         }
     };
 
+    let mcp_host = ports.as_ref().and_then(|p| p.mcp_host.clone());
     let orchestrator = ports.map(|p| {
         Arc::new(StageOrchestrator::with_config(
             Arc::clone(&store),
@@ -756,6 +854,8 @@ async fn run_backend_loop(
         store,
         orchestrator,
         gate_orchestrator,
+        mcp_host,
+        mcp_health: Vec::new(),
         active_cancel: None,
         is_stage_running: false,
         revision: 0,
@@ -779,6 +879,36 @@ async fn run_backend_loop(
             "bootstrap",
             format!("Failed to bootstrap workspace: {err}"),
         );
+    }
+
+    if let Some(host) = state.mcp_host.clone() {
+        let snapshots = match host.start_all().await {
+            Ok(snaps) => {
+                streams.verification_logs.push(
+                    LogLevel::Info,
+                    "mcp",
+                    format!("Started {} WP6 MCP server(s).", snaps.len()),
+                );
+                snaps
+            }
+            Err(err) => {
+                streams.verification_logs.push(
+                    LogLevel::Warn,
+                    "mcp",
+                    format!("Partial MCP startup warning: {err}"),
+                );
+                host.health_check_all().await
+            }
+        };
+        state.mcp_health = snapshots
+            .into_iter()
+            .map(|s| McpServerHealth {
+                name: Arc::from(s.server_name),
+                healthy: s.healthy,
+                latency_ms: s.latency_ms,
+                detail: Arc::from(s.detail),
+            })
+            .collect();
     }
 
     let (stage_done_tx, mut stage_done_rx) =
@@ -842,6 +972,9 @@ async fn run_backend_loop(
 
     if let Some(cancel) = state.active_cancel.take() {
         cancel.cancel();
+    }
+    if let Some(host) = state.mcp_host.take() {
+        let _ = host.shutdown_all().await;
     }
     state.store.close().await;
 }
@@ -1484,13 +1617,33 @@ async fn handle_command(
             kind,
             updated_source,
         } => {
-            match state
+            match state.store.get_iteration(iteration_id).await {
+                Ok(iter) if !iter.status.is_mutable() => {
+                    let msg = format!(
+                        "Recompile rejected: iteration {} is {:?}. Branch a new iteration to edit.",
+                        iter.version_tag, iter.status
+                    );
+                    state.status_banner = Some(Arc::from(msg.as_str()));
+                    streams.verification_logs.push(LogLevel::Error, "verify", msg);
+                    return true;
+                }
+                Err(err) => {
+                    let msg = format!("Recompile rejected: failed loading iteration {iteration_id}: {err}");
+                    state.status_banner = Some(Arc::from(msg.as_str()));
+                    streams.verification_logs.push(LogLevel::Error, "verify", msg);
+                    return true;
+                }
+                Ok(_) => {}
+            }
+
+            let source_for_compile = updated_source.clone();
+            let stored_source = match state
                 .store
                 .store_artifact_bytes(NewArtifactBytes {
                     iteration_id,
                     stage: state.selected_stage,
                     domain,
-                    kind,
+                    kind: kind.clone(),
                     logical_name: logical_name.clone(),
                     file_path,
                     bytes: updated_source.into_bytes(),
@@ -1505,10 +1658,11 @@ async fn handle_command(
                         LogLevel::Info,
                         "verify",
                         format!(
-                            "Stored `{logical_name}` in CAS ({}...). TODO(WP3): trigger harness-verify solver pipeline.",
+                            "Stored `{logical_name}` in CAS ({}...).",
                             &new_art.blake3_hash.as_str()[..12]
                         ),
                     );
+                    new_art
                 }
                 Err(err) => {
                     state.status_banner = Some(Arc::from(format!("Recompile failed: {err}")));
@@ -1517,6 +1671,228 @@ async fn handle_command(
                         "verify",
                         format!("Failed to store parametric source: {err}"),
                     );
+                    return true;
+                }
+            };
+
+            if let Some(orch) = state.orchestrator.clone() {
+                let cfg = orch.config();
+                let stem = strip_source_extension(&logical_name);
+                let compile_spec: Result<(String, String, serde_json::Value, Domain), String> = match (domain, &kind) {
+                    (Domain::Mechanical, ArtifactKind::CadScript) => Ok((
+                        cfg.cad_mcp_server.clone(),
+                        "cad_compile_parametric".to_owned(),
+                        json!({
+                            "source_code": source_for_compile,
+                            "engine": "cadquery",
+                            "logical_name": stem,
+                            "export_formats": ["step", "stl", "3mf", "glb"],
+                            "timeout_ms": cfg.stage4_tool_timeout_ms,
+                        }),
+                        Domain::Mechanical,
+                    )),
+                    (Domain::Pcb, ArtifactKind::PcbScript) => Ok((
+                        cfg.eda_mcp_server.clone(),
+                        "eda_compile_board".to_owned(),
+                        json!({
+                            "source_code": source_for_compile,
+                            "source_format": "py_kicad",
+                            "logical_name": stem,
+                            "run_erc_drc": true,
+                            "export_fab": true,
+                            "fail_on_drc_errors": false,
+                            "timeout_ms": cfg.stage4_tool_timeout_ms,
+                        }),
+                        Domain::Pcb,
+                    )),
+                    (Domain::Software | Domain::System, ArtifactKind::IcdJson) => {
+                        match serde_json::from_str::<serde_json::Value>(&source_for_compile) {
+                            Ok(icd_val) => Ok((
+                                cfg.sw_mcp_server.clone(),
+                                "sw_validate_icd_and_openapi".to_owned(),
+                                json!({ "icd_json": icd_val, "openapi_yaml": null }),
+                                domain,
+                            )),
+                            Err(e) => Err(format!("Invalid ICD JSON: {e}")),
+                        }
+                    }
+                    (Domain::Software, ArtifactKind::OpenApiYaml) => {
+                        let locked_icd = load_latest_icd_json(&state.store, iteration_id).await;
+                        match locked_icd {
+                            Some(icd_val) => Ok((
+                                cfg.sw_mcp_server.clone(),
+                                "sw_validate_icd_and_openapi".to_owned(),
+                                json!({ "icd_json": icd_val, "openapi_yaml": source_for_compile }),
+                                Domain::Software,
+                            )),
+                            None => Err("Cannot validate OpenAPI YAML without a locked CrossDomainIcdV2 artifact".to_owned()),
+                        }
+                    }
+                    (Domain::Software, ArtifactKind::Other(fmt)) if fmt == "dot" || fmt == "mermaid" => Ok((
+                        cfg.sw_mcp_server.clone(),
+                        "sw_render_diagram_svg".to_owned(),
+                        json!({
+                            "source": source_for_compile,
+                            "format": fmt,
+                            "logical_name": stem,
+                            "theme": "dark",
+                        }),
+                        Domain::Software,
+                    )),
+                    (Domain::Software, ArtifactKind::SwSpec) => {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&source_for_compile) {
+                            if let Some(target_stack) = val.get("target_stack").and_then(|v| v.as_str()) {
+                                let sw_spec = val.get("sw_spec_json").cloned().unwrap_or_else(|| val.clone());
+                                let openapi = val.get("openapi_yaml").and_then(|v| v.as_str()).map(str::to_owned);
+                                match load_latest_icd_json(&state.store, iteration_id).await {
+                                    Some(icd_val) => Ok((
+                                        cfg.sw_mcp_server.clone(),
+                                        "sw_generate_scaffold".to_owned(),
+                                        json!({
+                                            "logical_name": stem,
+                                            "target_stack": target_stack,
+                                            "sw_spec_json": sw_spec,
+                                            "icd_json": icd_val,
+                                            "openapi_yaml": openapi,
+                                        }),
+                                        Domain::Software,
+                                    )),
+                                    None => Err("Cannot generate software scaffold without locked CrossDomainIcdV2".to_owned()),
+                                }
+                            } else if let Some(dot_src) = val.get("diagram_dot").and_then(|v| v.as_str()) {
+                                Ok((
+                                    cfg.sw_mcp_server.clone(),
+                                    "sw_render_diagram_svg".to_owned(),
+                                    json!({
+                                        "source": dot_src,
+                                        "format": "dot",
+                                        "logical_name": stem,
+                                        "theme": "dark",
+                                    }),
+                                    Domain::Software,
+                                ))
+                            } else {
+                                Err("SwSpec JSON has neither `target_stack` nor `diagram_dot`".to_owned())
+                            }
+                        } else {
+                            Ok((
+                                cfg.sw_mcp_server.clone(),
+                                "sw_render_diagram_svg".to_owned(),
+                                json!({
+                                    "source": source_for_compile,
+                                    "format": "dot",
+                                    "logical_name": stem,
+                                    "theme": "dark",
+                                }),
+                                Domain::Software,
+                            ))
+                        }
+                    }
+                    _ => Err(format!("No live-edit compiler registered for ({domain}, {kind})")),
+                };
+
+                match compile_spec {
+                    Ok((server_name, tool_name, arguments, target_domain)) => {
+                        let thread_id = state.active_thread_id.unwrap_or_default();
+                        streams.verification_logs.push(
+                            LogLevel::Info,
+                            "verify",
+                            format!("Invoking {server_name}/{tool_name} for `{logical_name}`..."),
+                        );
+                        let cancel = CancellationToken::new();
+                        match compile_and_ingest(
+                            state.store.as_ref(),
+                            orch.mcp().as_ref(),
+                            CompileAndIngestRequest {
+                                iteration_id,
+                                stage: state.selected_stage,
+                                domain: target_domain,
+                                thread_id,
+                                server_name: server_name.clone(),
+                                tool_name: tool_name.clone(),
+                                arguments,
+                                timeout_ms: Some(cfg.stage4_tool_timeout_ms),
+                                fallback_verification_artifact_id: Some(stored_source.id),
+                                verification_tier: CriticalityTier::Tier1Heuristic,
+                            },
+                            cancel,
+                        )
+                        .await
+                        {
+                            Ok(Ok(outcome)) => {
+                                let status_str = outcome
+                                    .verification
+                                    .as_ref()
+                                    .map_or("ok", |v| v.status.as_str());
+                                streams.verification_logs.push(
+                                    LogLevel::Info,
+                                    "verify",
+                                    format!(
+                                        "Compiled `{logical_name}` via {server_name}/{tool_name} ({} ms, status={status_str}, {} artifact(s)).",
+                                        outcome.duration_ms,
+                                        outcome.ingested_artifacts.len()
+                                    ),
+                                );
+                                if let Some(vp_art) = outcome.primary_viewport_artifact {
+                                    state.active_viewport_artifact_id = Some(vp_art.id);
+                                }
+                                if outcome
+                                    .verification
+                                    .as_ref()
+                                    .is_some_and(|v| v.status == VerificationStatus::Failed)
+                                {
+                                    state.status_banner = Some(Arc::from(format!(
+                                        "Compiled `{logical_name}` with verification failures; inspect Verification Logs."
+                                    )));
+                                }
+                            }
+                            Ok(Err(mcp_err)) => {
+                                let err_msg = format!(
+                                    "{server_name}/{tool_name} failed [{}]: {}",
+                                    mcp_err.error_code, mcp_err.message
+                                );
+                                let _ = state
+                                    .store
+                                    .record_verification(NewVerification {
+                                        artifact_id: stored_source.id,
+                                        tier: CriticalityTier::Tier1Heuristic,
+                                        status: VerificationStatus::Failed,
+                                        metrics_json: serde_json::to_value(&mcp_err)
+                                            .unwrap_or(serde_json::Value::Null),
+                                        report_md: format!(
+                                            "{err_msg}\n\n{}",
+                                            mcp_err.traceback
+                                        ),
+                                    })
+                                    .await;
+                                state.status_banner = Some(Arc::from(err_msg.as_str()));
+                                streams.verification_logs.push(
+                                    LogLevel::Error,
+                                    "verify",
+                                    format!("{err_msg}\n{}", mcp_err.traceback),
+                                );
+                            }
+                            Err(err) => {
+                                let err_msg = format!("Recompile failed: {err}");
+                                state.status_banner = Some(Arc::from(err_msg.as_str()));
+                                streams.verification_logs.push(LogLevel::Error, "verify", err_msg);
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        let _ = state
+                            .store
+                            .record_verification(NewVerification {
+                                artifact_id: stored_source.id,
+                                tier: CriticalityTier::Tier1Heuristic,
+                                status: VerificationStatus::Failed,
+                                metrics_json: json!({ "error": msg }),
+                                report_md: msg.clone(),
+                            })
+                            .await;
+                        state.status_banner = Some(Arc::from(msg.as_str()));
+                        streams.verification_logs.push(LogLevel::Error, "verify", msg);
+                    }
                 }
             }
             true
@@ -1682,7 +2058,10 @@ async fn publish_snapshot(
 
     // Aggregate token usage from currently loaded thread messages.
     // TODO(WP1): Add `HarnessStore::iteration_token_usage(iteration_id)` for full-iteration totals.
-    let mut telemetry = TelemetrySnapshot::default();
+    let mut telemetry = TelemetrySnapshot {
+        mcp_servers: Arc::from(state.mcp_health.clone()),
+        ..TelemetrySnapshot::default()
+    };
     if let Some(thread_snap) = &active_thread {
         for mv in thread_snap.messages.iter() {
             if let Some(model) = &mv.message.model_id {
@@ -1877,14 +2256,35 @@ async fn refresh_stage_cards_cache(
 }
 
 fn is_editable_source_kind(kind: &ArtifactKind) -> bool {
-    matches!(
-        kind,
-        ArtifactKind::CadScript
-            | ArtifactKind::SolverSpec
-            | ArtifactKind::TypstSource
-            | ArtifactKind::SwSpec
-            | ArtifactKind::IcdJson
-    )
+    kind.is_editable_parametric_source()
+        || matches!(kind, ArtifactKind::SolverSpec | ArtifactKind::TypstSource)
+}
+
+fn strip_source_extension(logical_name: &str) -> String {
+    for ext in [".py", ".dot", ".mmd", ".json", ".yaml", ".yml", ".md"] {
+        if let Some(stem) = logical_name.strip_suffix(ext) {
+            if !stem.is_empty() {
+                return stem.to_owned();
+            }
+        }
+    }
+    logical_name.to_owned()
+}
+
+async fn load_latest_icd_json(
+    store: &HarnessStore,
+    iteration_id: IterationId,
+) -> Option<serde_json::Value> {
+    let artifacts = store
+        .list_artifacts_for_iteration(iteration_id, Some(Stage::DomainEngineering))
+        .await
+        .ok()?;
+    let icd_art = artifacts
+        .iter()
+        .rev()
+        .find(|a| a.kind == ArtifactKind::IcdJson)?;
+    let bytes = store.read_cas_bytes(&icd_art.blake3_hash).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 async fn load_and_cache_source(

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vedi-mcp-eda"
+version = "0.1.0"
+description = "Typed Python -> KiCad 8 S-expression + headless kicad-cli MCP server for Vedi WP6"
+requires-python = ">=3.11"
+dependencies = [
+  "vedi-mcp-common",
+]
+
+[project.scripts]
+vedi-mcp-eda = "vedi_mcp_eda.server:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.0",
+]
+
+[tool.uv.sources]
+vedi-mcp-common = { path = "../common" }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vedi_mcp_eda"]

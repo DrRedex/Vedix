@@ -1,6 +1,6 @@
 {
   "version": "v1",
-  "description": "Versioned system prompts and Draft-07 JSON schemas for Engineering Harness Stages 0–3",
+  "description": "Versioned system prompts and Draft-07 JSON schemas for Engineering Harness Stages 0–4",
   "entries": {
     "stage0_intake": {
       "prompt_file": "stage0_intake.prompt.md",
@@ -26,6 +26,31 @@
       "prompt_file": "stage3_feasibility.prompt.md",
       "schema_file": "stage3_feasibility.schema.json",
       "schema_name": "stage3_feasibility_output_v1"
+    },
+    "stage4_icd_synthesis": {
+      "prompt_file": "stage4_icd_synthesis.prompt.md",
+      "schema_file": "icd_v2.schema.json",
+      "schema_name": "cross_domain_icd_v2"
+    },
+    "stage4_mechanical": {
+      "prompt_file": "stage4_mechanical.prompt.md",
+      "schema_file": "stage4_mechanical.schema.json",
+      "schema_name": "stage4_mechanical_output_v1"
+    },
+    "stage4_pcb": {
+      "prompt_file": "stage4_pcb.prompt.md",
+      "schema_file": "stage4_pcb.schema.json",
+      "schema_name": "stage4_pcb_output_v1"
+    },
+    "stage4_software": {
+      "prompt_file": "stage4_software.prompt.md",
+      "schema_file": "stage4_software.schema.json",
+      "schema_name": "stage4_software_output_v1"
+    },
+    "stage4_repair": {
+      "prompt_file": "stage4_repair.prompt.md",
+      "schema_file": "stage4_repair.schema.json",
+      "schema_name": "stage4_repair_output_v1"
     }
   }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use egui_dock::{DockArea, DockState, Style};
 
-use crate::bridge::{AppSnapshot, RuntimeBridge, StoreConfig};
+use crate::bridge::{AppSnapshot, OrchestrationPorts, RuntimeBridge, StoreConfig};
 use crate::dock::{default_dock_state, HarnessTabViewer, WorkbenchTab};
 use crate::state::UiLocalState;
 use crate::viewport::{ViewportError, ViewportRegistry, ViewportSlot};
@@ -25,6 +25,21 @@ impl HarnessApp {
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>, store_config: StoreConfig) -> Self {
         let bridge = RuntimeBridge::spawn(store_config, cc.egui_ctx.clone());
+        Self::from_bridge(cc, bridge)
+    }
+
+    /// Creates the workbench shell with configured LLM/MCP orchestration ports.
+    #[must_use]
+    pub fn new_with_orchestrator(
+        cc: &eframe::CreationContext<'_>,
+        store_config: StoreConfig,
+        ports: OrchestrationPorts,
+    ) -> Self {
+        let bridge = RuntimeBridge::spawn_with_orchestrator(store_config, ports, cc.egui_ctx.clone());
+        Self::from_bridge(cc, bridge)
+    }
+
+    fn from_bridge(cc: &eframe::CreationContext<'_>, bridge: RuntimeBridge) -> Self {
         let snapshot = bridge.current_snapshot();
         let wgpu_render_state = cc.wgpu_render_state.clone();
         let mut viewports = ViewportRegistry::new();

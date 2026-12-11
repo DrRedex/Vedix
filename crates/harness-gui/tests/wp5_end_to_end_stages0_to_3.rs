@@ -589,6 +589,7 @@ async fn end_to_end_stages0_to_3_gui_cards_criticality_override_and_upstream_bra
     let ports = OrchestrationPorts {
         llm: Arc::new(LlmRouterStageAdapter::new(llm_router)),
         mcp: Arc::new(McpHostStageAdapter::new(Arc::clone(&mcp_supervisor) as Arc<dyn McpHost>)),
+        mcp_host: None,
         prompt_registry: PromptRegistry::bundled_v1(),
         orchestrator_config: StageOrchestratorConfig::default(),
     };

@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::ids::DecisionId;
-use crate::models::{filter_active_decisions_at_stage, Decision, Stage};
+use crate::models::{filter_active_decisions_at_stage, Decision, Domain, Stage};
 use crate::prompt_registry::{PromptKey, PromptRegistry, PromptRegistryError};
+use crate::stage4::McpToolErrorPayload;
 use crate::stage_schemas::{
-    Stage0IntakeOutput, Stage1PriorArtOutput, Stage2TradeoffsOutput,
+    Stage0IntakeOutput, Stage1PriorArtOutput, Stage2TradeoffsOutput, Stage3FeasibilityOutput,
 };
 
 /// Tuning parameters for [`ContextAssembler`].
@@ -61,6 +62,8 @@ pub struct ApprovedUpstreamOutputs {
     pub stage1_prior_art: Option<Stage1PriorArtOutput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage2_tradeoffs: Option<Stage2TradeoffsOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage3_feasibility: Option<Stage3FeasibilityOutput>,
 }
 
 /// Current-stage direct input (never raw historical chat messages from previous stages).
@@ -87,6 +90,32 @@ pub enum CurrentStageInput {
     /// Stage 3: perform feasibility rollup, subsystem decomposition, ICD JSON, and Criticality Matrix.
     Stage3Feasibility {
         revision_feedback: Option<String>,
+    },
+    /// Stage 4 Phase 4A: synthesize CrossDomainIcdV2 from Stage 3 + Decision Ledger.
+    Stage4IcdSynthesis {
+        revision_feedback: Option<String>,
+    },
+    /// Stage 4 Phase 4B Mechanical: CadQuery parametric script coupled to locked CrossDomainIcdV2.
+    Stage4Mechanical {
+        locked_icd_json: Value,
+        revision_feedback: Option<String>,
+    },
+    /// Stage 4 Phase 4B PCB: Typed Python -> KiCad 8 S-expr coupled to locked CrossDomainIcdV2.
+    Stage4Pcb {
+        locked_icd_json: Value,
+        revision_feedback: Option<String>,
+    },
+    /// Stage 4 Phase 4B Software: OpenAPI/DOT/sw_spec coupled to locked CrossDomainIcdV2.
+    Stage4Software {
+        locked_icd_json: Value,
+        revision_feedback: Option<String>,
+    },
+    /// Stage 4 bounded repair prompt: strictly scoped to previous source + compiler error + locked ICD.
+    Stage4Repair {
+        domain: Domain,
+        previous_source: String,
+        error: McpToolErrorPayload,
+        locked_icd_json: Option<Value>,
     },
 }
 
@@ -209,10 +238,24 @@ impl ContextAssembler {
             (Stage::Feasibility, CurrentStageInput::Stage3Feasibility { .. }) => {
                 PromptKey::Stage3Feasibility
             }
-            (
-                Stage::DomainEngineering | Stage::IntegrationAudit | Stage::MasterPacket,
-                _,
-            ) => return Err(ContextAssemblyError::UnsupportedStage(input.target_stage)),
+            (Stage::DomainEngineering, CurrentStageInput::Stage4IcdSynthesis { .. }) => {
+                PromptKey::Stage4IcdSynthesis
+            }
+            (Stage::DomainEngineering, CurrentStageInput::Stage4Mechanical { .. }) => {
+                PromptKey::Stage4Mechanical
+            }
+            (Stage::DomainEngineering, CurrentStageInput::Stage4Pcb { .. }) => {
+                PromptKey::Stage4Pcb
+            }
+            (Stage::DomainEngineering, CurrentStageInput::Stage4Software { .. }) => {
+                PromptKey::Stage4Software
+            }
+            (Stage::DomainEngineering, CurrentStageInput::Stage4Repair { .. }) => {
+                PromptKey::Stage4Repair
+            }
+            (Stage::IntegrationAudit | Stage::MasterPacket, _) => {
+                return Err(ContextAssemblyError::UnsupportedStage(input.target_stage))
+            }
             _ => {
                 return Err(ContextAssemblyError::StageInputMismatch {
                     target_stage: input.target_stage,
@@ -243,9 +286,9 @@ impl ContextAssembler {
 
         let mut upstream_map = serde_json::Map::new();
         let mut injected_upstream_stages = Vec::new();
+        let is_stage4_repair = matches!(input.stage_input, CurrentStageInput::Stage4Repair { .. });
 
-        // Enforce required approved upstream outputs for Stages 1–3.
-        if input.target_stage >= Stage::PriorArt {
+        if input.target_stage >= Stage::PriorArt && input.target_stage <= Stage::Feasibility {
             let stage0 = input.approved_outputs.stage0_intake.as_ref().ok_or(
                 ContextAssemblyError::MissingApprovedUpstreamOutput {
                     stage: input.target_stage,
@@ -254,33 +297,42 @@ impl ContextAssembler {
             )?;
             upstream_map.insert("stage0_intake".to_owned(), serde_json::to_value(stage0)?);
             injected_upstream_stages.push(Stage::Intake);
-        }
 
-        if input.target_stage >= Stage::Modifications {
-            let stage1 = input.approved_outputs.stage1_prior_art.as_ref().ok_or(
+            if input.target_stage >= Stage::Modifications {
+                let stage1 = input.approved_outputs.stage1_prior_art.as_ref().ok_or(
+                    ContextAssemblyError::MissingApprovedUpstreamOutput {
+                        stage: input.target_stage,
+                        required_upstream: Stage::PriorArt,
+                    },
+                )?;
+                let projected_stage1 = if self.config.include_full_bibtex_downstream {
+                    serde_json::to_value(stage1)?
+                } else {
+                    compact_stage1_for_downstream(stage1)
+                };
+                upstream_map.insert("stage1_prior_art".to_owned(), projected_stage1);
+                injected_upstream_stages.push(Stage::PriorArt);
+            }
+
+            if input.target_stage >= Stage::Feasibility {
+                let stage2 = input.approved_outputs.stage2_tradeoffs.as_ref().ok_or(
+                    ContextAssemblyError::MissingApprovedUpstreamOutput {
+                        stage: input.target_stage,
+                        required_upstream: Stage::Modifications,
+                    },
+                )?;
+                upstream_map.insert("stage2_tradeoffs".to_owned(), serde_json::to_value(stage2)?);
+                injected_upstream_stages.push(Stage::Modifications);
+            }
+        } else if input.target_stage == Stage::DomainEngineering && !is_stage4_repair {
+            let stage3 = input.approved_outputs.stage3_feasibility.as_ref().ok_or(
                 ContextAssemblyError::MissingApprovedUpstreamOutput {
                     stage: input.target_stage,
-                    required_upstream: Stage::PriorArt,
+                    required_upstream: Stage::Feasibility,
                 },
             )?;
-            let projected_stage1 = if self.config.include_full_bibtex_downstream {
-                serde_json::to_value(stage1)?
-            } else {
-                compact_stage1_for_downstream(stage1)
-            };
-            upstream_map.insert("stage1_prior_art".to_owned(), projected_stage1);
-            injected_upstream_stages.push(Stage::PriorArt);
-        }
-
-        if input.target_stage >= Stage::Feasibility {
-            let stage2 = input.approved_outputs.stage2_tradeoffs.as_ref().ok_or(
-                ContextAssemblyError::MissingApprovedUpstreamOutput {
-                    stage: input.target_stage,
-                    required_upstream: Stage::Modifications,
-                },
-            )?;
-            upstream_map.insert("stage2_tradeoffs".to_owned(), serde_json::to_value(stage2)?);
-            injected_upstream_stages.push(Stage::Modifications);
+            upstream_map.insert("stage3_feasibility".to_owned(), serde_json::to_value(stage3)?);
+            injected_upstream_stages.push(Stage::Feasibility);
         }
 
         let mut upstream_json = serde_json::to_string_pretty(&Value::Object(upstream_map))?;
@@ -350,6 +402,72 @@ impl ContextAssembler {
                 user_prompt.push_str("<STAGE3_TASK>\nPerform a quantitative feasibility analysis of the selected Stage 2 concept, decompose into Mechanical, PCB, and Software subsystems with mass/power/cost budgets, produce the initial ICD JSON, and assign Tier1Fast vs Tier2Solver verification tiers in the Criticality Matrix based on failure criticality.\n</STAGE3_TASK>\n");
                 append_revision_block(&mut user_prompt, revision_feedback.as_deref());
             }
+            CurrentStageInput::Stage4IcdSynthesis { revision_feedback } => {
+                user_prompt.push_str("<STAGE4A_TASK>\nSynthesize a coordinate-consistent CrossDomainIcdV2 JSON document (schema_version \"2.0\") coupling Mechanical (Enclosure Global Frame, mm), PCB (Local 2D Frame, mm), Electrical power rails & connectors, Thermal limits, and Software communications protocols.\n</STAGE4A_TASK>\n");
+                append_revision_block(&mut user_prompt, revision_feedback.as_deref());
+            }
+            CurrentStageInput::Stage4Mechanical {
+                locked_icd_json,
+                revision_feedback,
+            } => {
+                let icd_str = serde_json::to_string_pretty(locked_icd_json)?;
+                user_prompt.push_str("<LOCKED_CROSS_DOMAIN_ICD_V2>\n");
+                user_prompt.push_str(&icd_str);
+                user_prompt.push_str("\n</LOCKED_CROSS_DOMAIN_ICD_V2>\n\n");
+                user_prompt.push_str("<STAGE4B_MECHANICAL_TASK>\nGenerate a parametric CadQuery Python script with top-of-file `@dataclass class Params:` + `PARAMS = Params()` and `def build(p: Params)` strictly matching the enclosure cavity, wall thickness, mounting holes, and connector cutouts in LOCKED_CROSS_DOMAIN_ICD_V2.\n</STAGE4B_MECHANICAL_TASK>\n");
+                append_revision_block(&mut user_prompt, revision_feedback.as_deref());
+            }
+            CurrentStageInput::Stage4Pcb {
+                locked_icd_json,
+                revision_feedback,
+            } => {
+                let icd_str = serde_json::to_string_pretty(locked_icd_json)?;
+                user_prompt.push_str("<LOCKED_CROSS_DOMAIN_ICD_V2>\n");
+                user_prompt.push_str(&icd_str);
+                user_prompt.push_str("\n</LOCKED_CROSS_DOMAIN_ICD_V2>\n\n");
+                user_prompt.push_str("<STAGE4B_PCB_TASK>\nGenerate a parametric Python PCB script with top-of-file `@dataclass class Params:` + `PARAMS = Params()` and `def build(p: Params) -> dict` strictly matching the board outline, mounting holes, connector positions/pinouts, power rails, and fully routed copper tracks/vias in LOCKED_CROSS_DOMAIN_ICD_V2.\n</STAGE4B_PCB_TASK>\n");
+                append_revision_block(&mut user_prompt, revision_feedback.as_deref());
+            }
+            CurrentStageInput::Stage4Software {
+                locked_icd_json,
+                revision_feedback,
+            } => {
+                let icd_str = serde_json::to_string_pretty(locked_icd_json)?;
+                user_prompt.push_str("<LOCKED_CROSS_DOMAIN_ICD_V2>\n");
+                user_prompt.push_str(&icd_str);
+                user_prompt.push_str("\n</LOCKED_CROSS_DOMAIN_ICD_V2>\n\n");
+                user_prompt.push_str("<STAGE4B_SOFTWARE_TASK>\nGenerate the Software Architecture spec (`sw_spec_json`), pure Graphviz DOT diagram (`diagram_dot`), target stack, and optional OpenAPI 3.0/3.1 YAML strictly matching LOCKED_CROSS_DOMAIN_ICD_V2.\n</STAGE4B_SOFTWARE_TASK>\n");
+                append_revision_block(&mut user_prompt, revision_feedback.as_deref());
+            }
+            CurrentStageInput::Stage4Repair {
+                domain,
+                previous_source,
+                error,
+                locked_icd_json,
+            } => {
+                if let Some(icd) = locked_icd_json {
+                    let icd_str = serde_json::to_string_pretty(icd)?;
+                    user_prompt.push_str("<LOCKED_CROSS_DOMAIN_ICD_V2>\n");
+                    user_prompt.push_str(&icd_str);
+                    user_prompt.push_str("\n</LOCKED_CROSS_DOMAIN_ICD_V2>\n\n");
+                }
+                user_prompt.push_str(&format!("<REPAIR_DOMAIN>{}</REPAIR_DOMAIN>\n\n", domain.as_str()));
+                user_prompt.push_str("<PREVIOUS_SOURCE>\n");
+                user_prompt.push_str(previous_source);
+                user_prompt.push_str("\n</PREVIOUS_SOURCE>\n\n");
+                let err_json = serde_json::to_string_pretty(&json!({
+                    "error_code": error.error_code,
+                    "message": error.message,
+                    "line": error.line,
+                    "column": error.column,
+                    "traceback": truncate_str_bytes(&error.traceback, 16_384),
+                    "diagnostics": error.diagnostics,
+                    "repair_hints": error.repair_hints,
+                }))?;
+                user_prompt.push_str("<COMPILER_ERROR>\n");
+                user_prompt.push_str(&err_json);
+                user_prompt.push_str("\n</COMPILER_ERROR>\n");
+            }
         }
 
         Ok(AssembledStageContext {
@@ -373,6 +491,17 @@ fn append_revision_block(buf: &mut String, feedback: Option<&str>) {
         buf.push_str(text);
         buf.push_str("\n</REVISION_FEEDBACK>\n");
     }
+}
+
+fn truncate_str_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n...[truncated]", &input[..end])
 }
 
 fn compact_stage1_for_downstream(stage1: &Stage1PriorArtOutput) -> Value {

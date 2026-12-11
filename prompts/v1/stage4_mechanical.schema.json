@@ -1,0 +1,22 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Stage4MechanicalOutput",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["logical_name", "source_code", "design_summary"],
+  "properties": {
+    "logical_name": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+    },
+    "source_code": {
+      "type": "string",
+      "minLength": 20
+    },
+    "design_summary": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::models::Stage;
 
-/// Canonical prompt/schema registry key for Stages 0–3.
+/// Canonical prompt/schema registry key for Stages 0–4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptKey {
@@ -18,15 +18,25 @@ pub enum PromptKey {
     Stage1PriorArt,
     Stage2Modifications,
     Stage3Feasibility,
+    Stage4IcdSynthesis,
+    Stage4Mechanical,
+    Stage4Pcb,
+    Stage4Software,
+    Stage4Repair,
 }
 
 impl PromptKey {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 10] = [
         Self::Stage0Intake,
         Self::Stage1SearchPlan,
         Self::Stage1PriorArt,
         Self::Stage2Modifications,
         Self::Stage3Feasibility,
+        Self::Stage4IcdSynthesis,
+        Self::Stage4Mechanical,
+        Self::Stage4Pcb,
+        Self::Stage4Software,
+        Self::Stage4Repair,
     ];
 
     #[must_use]
@@ -37,6 +47,11 @@ impl PromptKey {
             Self::Stage1PriorArt => "stage1_prior_art",
             Self::Stage2Modifications => "stage2_modifications",
             Self::Stage3Feasibility => "stage3_feasibility",
+            Self::Stage4IcdSynthesis => "stage4_icd_synthesis",
+            Self::Stage4Mechanical => "stage4_mechanical",
+            Self::Stage4Pcb => "stage4_pcb",
+            Self::Stage4Software => "stage4_software",
+            Self::Stage4Repair => "stage4_repair",
         }
     }
 
@@ -47,6 +62,11 @@ impl PromptKey {
             Self::Stage1SearchPlan | Self::Stage1PriorArt => Stage::PriorArt,
             Self::Stage2Modifications => Stage::Modifications,
             Self::Stage3Feasibility => Stage::Feasibility,
+            Self::Stage4IcdSynthesis
+            | Self::Stage4Mechanical
+            | Self::Stage4Pcb
+            | Self::Stage4Software
+            | Self::Stage4Repair => Stage::DomainEngineering,
         }
     }
 }
@@ -225,7 +245,7 @@ impl PromptRegistry {
     /// baseline even when invoked outside the repository root.
     #[must_use]
     pub fn bundled_v1() -> Self {
-        let entries: [(PromptKey, &str, &str, &str); 5] = [
+        let entries: [(PromptKey, &str, &str, &str); 10] = [
             (
                 PromptKey::Stage0Intake,
                 "stage0_intake_output_v1",
@@ -255,6 +275,36 @@ impl PromptRegistry {
                 "stage3_feasibility_output_v1",
                 include_str!("../../../prompts/v1/stage3_feasibility.prompt.md"),
                 include_str!("../../../prompts/v1/stage3_feasibility.schema.json"),
+            ),
+            (
+                PromptKey::Stage4IcdSynthesis,
+                "cross_domain_icd_v2",
+                include_str!("../../../prompts/v1/stage4_icd_synthesis.prompt.md"),
+                include_str!("../../../prompts/v1/icd_v2.schema.json"),
+            ),
+            (
+                PromptKey::Stage4Mechanical,
+                "stage4_mechanical_output_v1",
+                include_str!("../../../prompts/v1/stage4_mechanical.prompt.md"),
+                include_str!("../../../prompts/v1/stage4_mechanical.schema.json"),
+            ),
+            (
+                PromptKey::Stage4Pcb,
+                "stage4_pcb_output_v1",
+                include_str!("../../../prompts/v1/stage4_pcb.prompt.md"),
+                include_str!("../../../prompts/v1/stage4_pcb.schema.json"),
+            ),
+            (
+                PromptKey::Stage4Software,
+                "stage4_software_output_v1",
+                include_str!("../../../prompts/v1/stage4_software.prompt.md"),
+                include_str!("../../../prompts/v1/stage4_software.schema.json"),
+            ),
+            (
+                PromptKey::Stage4Repair,
+                "stage4_repair_output_v1",
+                include_str!("../../../prompts/v1/stage4_repair.prompt.md"),
+                include_str!("../../../prompts/v1/stage4_repair.schema.json"),
             ),
         ];
 

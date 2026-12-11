@@ -1,7 +1,7 @@
 //! Declarative TOML and JSON configuration schema for MCP server registration and supervision.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -57,6 +57,50 @@ impl Default for McpConfig {
 }
 
 impl McpConfig {
+    /// Builds default WP6 `cad`, `eda`, and `sw` stdio MCP server definitions resolved relative
+    /// to `workspace_root` using each server's pre-synced `.venv/bin/python` (zero hardcoded
+    /// user paths and zero runtime network sync).
+    #[must_use]
+    pub fn default_wp6_servers(workspace_root: impl AsRef<Path>) -> Self {
+        Self::default().with_wp6_servers(workspace_root)
+    }
+
+    /// Inserts default WP6 `cad`, `eda`, and `sw` stdio MCP server configurations if not already set.
+    #[must_use]
+    pub fn with_wp6_servers(mut self, workspace_root: impl AsRef<Path>) -> Self {
+        let root = workspace_root.as_ref();
+        let specs = [
+            ("cad", "mcp-servers/cad", "vedi_mcp_cad.server", 60_000),
+            ("eda", "mcp-servers/eda", "vedi_mcp_eda.server", 60_000),
+            ("sw", "mcp-servers/sw", "vedi_mcp_sw.server", 30_000),
+        ];
+
+        for (name, rel_dir, module, timeout_ms) in specs {
+            if self.servers.contains_key(name) {
+                continue;
+            }
+            let server_dir = root.join(rel_dir);
+            let python_bin = server_dir.join(".venv").join("bin").join("python");
+            self.servers.insert(
+                name.to_owned(),
+                McpServerConfig {
+                    auto_start: true,
+                    startup_timeout_ms: Some(15_000),
+                    call_timeout_ms: Some(timeout_ms),
+                    kill_on_timeout: true,
+                    transport: TransportConfig::Stdio {
+                        command: python_bin.to_string_lossy().into_owned(),
+                        args: vec!["-m".to_owned(), module.to_owned()],
+                        cwd: Some(server_dir),
+                        env: BTreeMap::new(),
+                        env_secrets: BTreeMap::new(),
+                    },
+                },
+            );
+        }
+        self
+    }
+
     /// Parses `[mcp]` from either a full harness TOML document or a standalone MCP TOML document.
     pub fn from_toml_str(input: &str) -> McpResult<Self> {
         #[derive(Deserialize)]

@@ -23,6 +23,11 @@ fn map_task_hint(hint: StageLlmTaskHint) -> RoutingTask {
         StageLlmTaskHint::TradeoffDesign | StageLlmTaskHint::FeasibilityAnalysis => {
             RoutingTask::GeneralChat
         }
+        StageLlmTaskHint::IcdSynthesis
+        | StageLlmTaskHint::ParametricCadCodegen
+        | StageLlmTaskHint::ParametricPcbCodegen
+        | StageLlmTaskHint::SoftwareArchitecture
+        | StageLlmTaskHint::ParametricRepair => RoutingTask::ParametricCodegen,
     }
 }
 
@@ -60,6 +65,7 @@ async fn execute_stage_request<R: LlmRouter + ?Sized>(
         .await
         .map_err(|err| match err {
             LlmError::Cancelled => OrchestratorError::Cancelled,
+            LlmError::BudgetExceeded { .. } => OrchestratorError::BudgetExceeded(err.to_string()),
             other => OrchestratorError::Llm(other.to_string()),
         })?;
 
