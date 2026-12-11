@@ -111,7 +111,7 @@ To enable live web/academic/patent APIs in `harness-mcp-search`, set any combina
 
 ### Hybrid Local/Cloud LLM Routing (`harness-llm`)
 
-`harness-llm` accepts declarative TOML/JSON routing profiles and rejects plaintext API keys at parse time (secrets are loaded via environment variables or optional OS keychain integration with `--features keychain`):
+`harness-llm` accepts declarative TOML/JSON routing profiles. **API keys are never stored in the profile** — the parser rejects plaintext keys at load time, so secrets must be injected via environment variables or the OS keychain (see [Storing API Keys](#storing-api-keys) below). A profile is parsed at startup from a standalone `[llm]` document (or a root harness TOML containing `[llm]`) and handed to a `HybridLlmRouter`:
 
 ```toml
 [llm]
@@ -156,6 +156,85 @@ domain_engineering = "cloud_reasoning"
 log_summarization = "local_fast"
 ledger_extraction = "local_fast"
 ```
+
+Because `harness-llm` is a library crate, the host application decides where the profile file lives. The desktop bootstrap (`crates/harness-gui/src/main.rs`) wires routers in code — see [`OrchestrationPorts::from_wp3`](crates/harness-gui/src/bridge.rs) (construct a `HybridLlmRouter`, then attach it via `HarnessApp::new_with_orchestrator`). The default WP6 desktop bootstrap starts with a no-op LLM port so the workbench runs MCP-only; add a routing profile to enable LLM generation. The `wp3_llm_mock_integration` tests show a complete working router bootstrap.
+
+#### Storing API Keys
+
+Secrets are resolved from one of three `credential` sources on each provider:
+
+| `credential` kind | Where the key lives | Use case |
+| :--- | :--- | :--- |
+| `{ kind = "none" }` | *(no key)* | Local Ollama / llama.cpp / vLLM endpoints |
+| `{ kind = "env", var = "NAME" }` | Environment variable `NAME` (default resolver) | Cloud APIs and BYOK gateways (recommended) |
+| `{ kind = "keychain", service = "...", account = "..." }` | OS keychain / secret service | Desktop sessions; requires the `keychain` cargo feature |
+
+The environment variable name is arbitrary and explicit (`var = ...`), but the conventional names are:
+
+| Provider `kind` | Locality | Auth header sent | Conventional env var |
+| :--- | :--- | :--- | :--- |
+| `ollama` | `local` | *(none)* | — |
+| `openai_compatible` | `local` / `cloud` | `Authorization: Bearer <key>` | `OPENAI_API_KEY` (or your gateway's, e.g. `KIT_API_KEY`) |
+| `openai` | `cloud` | `Authorization: Bearer <key>` | `OPENAI_API_KEY` |
+| `anthropic` | `cloud` | `x-api-key: <key>` | `ANTHROPIC_API_KEY` |
+| `gemini` | `cloud` | `x-goog-api-key: <key>` | `GEMINI_API_KEY` |
+
+**1. Environment variables (recommended).** Reference the key by variable name in the profile:
+
+```toml
+[llm.providers.anthropic_cloud]
+kind = "anthropic"
+locality = "cloud"
+base_url = "https://api.anthropic.com"
+api_version = "2023-06-01"
+credential = { kind = "env", var = "ANTHROPIC_API_KEY" }
+```
+
+Then export the keys in the shell that launches `eng-harness` (e.g. in `~/.bashrc`, `~/.zshrc`, or a wrapper script):
+
+```bash
+export ANTHROPIC_API_KEY=sk-ant-...
+export GEMINI_API_KEY=...
+export OPENAI_API_KEY=...
+```
+
+**2. OS keychain (optional).** Compile the `keychain` feature and reference `service`/`account` (the lookup uses the `keyring` crate, so store the entry with any compatible tool, e.g. `secret-tool store --label=vedix service vedix account anthropic`):
+
+```toml
+[llm.providers.anthropic_cloud]
+kind = "anthropic"
+locality = "cloud"
+base_url = "https://api.anthropic.com"
+api_version = "2023-06-01"
+credential = { kind = "keychain", service = "vedix", account = "anthropic" }
+```
+
+```bash
+cargo build --bin eng-harness --features harness-llm/keychain
+```
+
+> **Security invariants (enforced at parse time):** plaintext `api_key` fields, auth headers (`authorization`, `x-api-key`, `x-goog-api-key`, …) in `extra_headers`, and credentials embedded in `base_url` (`user:pass@` or `?key=…`) are all rejected; use `credential` instead. `extra_headers` is only for non-secret headers.
+
+#### MCP Server Secrets
+
+MCP servers use the same credential mechanism, configured under `HARNESS_MCP_CONFIG`: `env_secrets` injects secret environment variables into stdio servers, while `bearer_secret` and `header_secrets` authenticate HTTP/SSE servers:
+
+```toml
+[mcp.servers.solver]
+transport = "http_sse"
+url = "https://solver.example.com/mcp/sse"
+auto_start = true
+bearer_secret = { kind = "env", var = "SOLVER_MCP_TOKEN" }
+
+[mcp.servers.eda]
+transport = "stdio"
+command = "./mcp-servers/eda/.venv/bin/python"
+args = ["-m", "vedix_mcp_eda.server"]
+auto_start = true
+env_secrets = { EDA_LICENSE_KEY = { kind = "env", var = "EDA_LICENSE_KEY" } }
+```
+
+For web/academic/patent search keys used by `harness-mcp-search`, see [Custom MCP Server Configuration](#custom-mcp-server-configuration-harness_mcp_config) above.
 
 ### Running the Test Suites
 
