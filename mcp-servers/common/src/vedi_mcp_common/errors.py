@@ -18,6 +18,9 @@ class ErrorCode:
     ERC_DRC_FAILED = "ERC_DRC_FAILED"
     SCHEMA_VALIDATION_ERROR = "SCHEMA_VALIDATION_ERROR"
     TIMEOUT = "TIMEOUT"
+    MEMORY_LIMIT_EXCEEDED = "MEMORY_LIMIT_EXCEEDED"
+    INVALID_SPEC = "INVALID_SPEC"
+    NOT_IMPLEMENTED_BACKEND = "NOT_IMPLEMENTED_BACKEND"
     INTERNAL_ERROR = "INTERNAL_ERROR"
 
 
@@ -52,6 +55,7 @@ class ToolError(Exception):
         return {
             "ok": False,
             "error_code": self.error_code,
+            "code": self.error_code,
             "message": self.message,
             "line": self.line,
             "column": self.column,

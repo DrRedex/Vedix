@@ -19,7 +19,7 @@ use crate::fsm::{FsmError, StageFsm, TransitionOutcome};
 use crate::ids::{Blake3Hash, DecisionId, IterationId, ProjectId, ThreadId};
 use crate::models::{
     filter_active_decisions, Artifact, ArtifactKind, Decision, Domain, Iteration, Message,
-    MessageRole, Project, Stage, Thread, ThreadStatus, TokenUsage,
+    MessageRole, Project, Stage, Thread, ThreadStatus, TokenUsage, Verification,
 };
 use crate::prompt_registry::{PromptKey, PromptRegistryError};
 use crate::stage4::{
@@ -40,6 +40,8 @@ pub const DEFAULT_CAD_MCP_SERVER: &str = "cad";
 pub const DEFAULT_EDA_MCP_SERVER: &str = "eda";
 /// Default MCP server name for `mcp-servers/sw`.
 pub const DEFAULT_SW_MCP_SERVER: &str = "sw";
+/// Default MCP server name for the WP7 Tier 2 `mcp-servers/solver`.
+pub const DEFAULT_SOLVER_MCP_SERVER: &str = "solver";
 
 /// Errors returned by [`StageOrchestrator`] and its port adapters.
 #[derive(Debug, thiserror::Error)]
@@ -103,6 +105,7 @@ pub enum StageLlmTaskHint {
     ParametricPcbCodegen,
     SoftwareArchitecture,
     ParametricRepair,
+    IntegrationGrading,
 }
 
 /// Structured LLM call request issued by [`StageOrchestrator`].
@@ -259,7 +262,11 @@ pub trait StageStorePort: Send + Sync {
     async fn record_verification(
         &self,
         input: StageVerificationWrite,
-    ) -> Result<crate::models::Verification, OrchestratorError>;
+    ) -> Result<Verification, OrchestratorError>;
+    async fn list_verifications_for_iteration(
+        &self,
+        iteration_id: IterationId,
+    ) -> Result<Vec<Verification>, OrchestratorError>;
 }
 
 /// Structured LLM port implemented by `harness-llm::LlmRouter`.
@@ -297,6 +304,8 @@ pub struct StageOrchestratorConfig {
     pub eda_mcp_server: String,
     /// Registered MCP server name for `mcp-servers/sw`.
     pub sw_mcp_server: String,
+    /// Registered MCP server name for the WP7 Tier 2 `mcp-servers/solver`.
+    pub solver_mcp_server: String,
     /// Maximum bounded repair retries per Stage 4 compile loop (clamped `<= 4`, default `3`).
     pub stage4_max_retries: usize,
     /// Per-call timeout (ms) for Stage 4 MCP compile tool calls.
@@ -320,6 +329,7 @@ impl Default for StageOrchestratorConfig {
             cad_mcp_server: DEFAULT_CAD_MCP_SERVER.to_owned(),
             eda_mcp_server: DEFAULT_EDA_MCP_SERVER.to_owned(),
             sw_mcp_server: DEFAULT_SW_MCP_SERVER.to_owned(),
+            solver_mcp_server: DEFAULT_SOLVER_MCP_SERVER.to_owned(),
             stage4_max_retries: 3,
             stage4_tool_timeout_ms: 60_000,
         }

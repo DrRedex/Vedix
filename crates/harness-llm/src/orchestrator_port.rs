@@ -28,6 +28,7 @@ fn map_task_hint(hint: StageLlmTaskHint) -> RoutingTask {
         | StageLlmTaskHint::ParametricPcbCodegen
         | StageLlmTaskHint::SoftwareArchitecture
         | StageLlmTaskHint::ParametricRepair => RoutingTask::ParametricCodegen,
+        StageLlmTaskHint::IntegrationGrading => RoutingTask::IntegrationGrading,
     }
 }
 

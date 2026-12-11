@@ -88,6 +88,7 @@ impl McpConfig {
                     startup_timeout_ms: Some(15_000),
                     call_timeout_ms: Some(timeout_ms),
                     kill_on_timeout: true,
+                    kill_on_cancel: false,
                     transport: TransportConfig::Stdio {
                         command: python_bin.to_string_lossy().into_owned(),
                         args: vec!["-m".to_owned(), module.to_owned()],
@@ -98,6 +99,38 @@ impl McpConfig {
                 },
             );
         }
+        self
+    }
+
+    /// Inserts the WP7 Tier 2 `solver` stdio MCP server configuration if not already set.
+    ///
+    /// Registers `mcp-servers/solver/.venv/bin/python -m vedi_mcp_solver.server` with
+    /// `kill_on_timeout = true` and `kill_on_cancel = true` so that heavy Gmsh/CalculiX/ngspice
+    /// process groups are torn down when a Tier 2 job times out or is cancelled.
+    #[must_use]
+    pub fn with_wp7_solver_server(mut self, workspace_root: impl AsRef<Path>) -> Self {
+        if self.servers.contains_key("solver") {
+            return self;
+        }
+        let server_dir = workspace_root.as_ref().join("mcp-servers/solver");
+        let python_bin = server_dir.join(".venv").join("bin").join("python");
+        self.servers.insert(
+            "solver".to_owned(),
+            McpServerConfig {
+                auto_start: true,
+                startup_timeout_ms: Some(15_000),
+                call_timeout_ms: Some(300_000),
+                kill_on_timeout: true,
+                kill_on_cancel: true,
+                transport: TransportConfig::Stdio {
+                    command: python_bin.to_string_lossy().into_owned(),
+                    args: vec!["-m".to_owned(), "vedi_mcp_solver.server".to_owned()],
+                    cwd: Some(server_dir),
+                    env: BTreeMap::new(),
+                    env_secrets: BTreeMap::new(),
+                },
+            },
+        );
         self
     }
 
@@ -145,6 +178,8 @@ impl McpConfig {
                 call_timeout_ms: Option<u64>,
                 #[serde(default)]
                 kill_on_timeout: bool,
+                #[serde(default)]
+                kill_on_cancel: bool,
             },
             HttpSse {
                 url: String,
@@ -173,11 +208,13 @@ impl McpConfig {
                         auto_start,
                         call_timeout_ms,
                         kill_on_timeout,
+                        kill_on_cancel,
                     } => McpServerConfig {
                         auto_start,
                         startup_timeout_ms: None,
                         call_timeout_ms,
                         kill_on_timeout,
+                        kill_on_cancel,
                         transport: TransportConfig::Stdio {
                             command,
                             args,
@@ -198,6 +235,7 @@ impl McpConfig {
                         startup_timeout_ms: None,
                         call_timeout_ms,
                         kill_on_timeout: false,
+                        kill_on_cancel: false,
                         transport: TransportConfig::HttpSse {
                             url,
                             headers,
@@ -272,6 +310,10 @@ pub struct McpServerConfig {
     /// If `true`, a stdio server whose tool call times out is killed & stopped so stuck workers do not linger.
     #[serde(default)]
     pub kill_on_timeout: bool,
+    /// If `true`, a stdio server whose tool call is cancelled is killed & stopped so heavy child
+    /// processes (e.g. Tier 2 FEA/SPICE solvers) cannot outlive the cancelled request.
+    #[serde(default)]
+    pub kill_on_cancel: bool,
     #[serde(flatten)]
     pub transport: TransportConfig,
 }

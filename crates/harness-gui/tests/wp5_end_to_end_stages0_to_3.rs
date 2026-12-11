@@ -562,6 +562,7 @@ async fn end_to_end_stages0_to_3_gui_cards_criticality_override_and_upstream_bra
             startup_timeout_ms: Some(10_000),
             call_timeout_ms: Some(10_000),
             kill_on_timeout: true,
+            kill_on_cancel: false,
             transport: TransportConfig::Stdio {
                 command: search_bin.to_string_lossy().into_owned(),
                 args: Vec::new(),

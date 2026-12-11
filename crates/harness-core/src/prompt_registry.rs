@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::models::Stage;
 
-/// Canonical prompt/schema registry key for Stages 0–4.
+/// Canonical prompt/schema registry key for Stages 0–5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptKey {
@@ -23,10 +23,11 @@ pub enum PromptKey {
     Stage4Pcb,
     Stage4Software,
     Stage4Repair,
+    Stage5IntegrationGrader,
 }
 
 impl PromptKey {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Stage0Intake,
         Self::Stage1SearchPlan,
         Self::Stage1PriorArt,
@@ -37,6 +38,7 @@ impl PromptKey {
         Self::Stage4Pcb,
         Self::Stage4Software,
         Self::Stage4Repair,
+        Self::Stage5IntegrationGrader,
     ];
 
     #[must_use]
@@ -52,6 +54,7 @@ impl PromptKey {
             Self::Stage4Pcb => "stage4_pcb",
             Self::Stage4Software => "stage4_software",
             Self::Stage4Repair => "stage4_repair",
+            Self::Stage5IntegrationGrader => "stage5_integration_grader",
         }
     }
 
@@ -67,6 +70,7 @@ impl PromptKey {
             | Self::Stage4Pcb
             | Self::Stage4Software
             | Self::Stage4Repair => Stage::DomainEngineering,
+            Self::Stage5IntegrationGrader => Stage::IntegrationAudit,
         }
     }
 }
@@ -245,7 +249,7 @@ impl PromptRegistry {
     /// baseline even when invoked outside the repository root.
     #[must_use]
     pub fn bundled_v1() -> Self {
-        let entries: [(PromptKey, &str, &str, &str); 10] = [
+        let entries: [(PromptKey, &str, &str, &str); 11] = [
             (
                 PromptKey::Stage0Intake,
                 "stage0_intake_output_v1",
@@ -305,6 +309,12 @@ impl PromptRegistry {
                 "stage4_repair_output_v1",
                 include_str!("../../../prompts/v1/stage4_repair.prompt.md"),
                 include_str!("../../../prompts/v1/stage4_repair.schema.json"),
+            ),
+            (
+                PromptKey::Stage5IntegrationGrader,
+                "stage5_integration_grader_output_v1",
+                include_str!("../../../prompts/v1/stage5_integration_grader.prompt.md"),
+                include_str!("../../../prompts/v1/stage5_integration_grader.schema.json"),
             ),
         ];
 

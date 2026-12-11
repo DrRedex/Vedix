@@ -196,4 +196,13 @@ impl StageStorePort for HarnessStore {
         .await
         .map_err(map_store_err)
     }
+
+    async fn list_verifications_for_iteration(
+        &self,
+        iteration_id: IterationId,
+    ) -> Result<Vec<Verification>, OrchestratorError> {
+        HarnessStore::list_verifications_for_iteration(self, iteration_id, None)
+            .await
+            .map_err(map_store_err)
+    }
 }

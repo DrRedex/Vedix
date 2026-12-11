@@ -598,3 +598,93 @@ async fn stdio_hard_timeout_and_drop_kill_entire_process_tree_without_zombies() 
         }
     )));
 }
+
+/// WP7 adversarial: `kill_on_cancel = true` must group-kill a SIGTERM-ignoring grandchild,
+/// reap the leader, invalidate the cached session, and transparently respawn on the next call.
+#[tokio::test]
+async fn stdio_cancel_with_kill_on_cancel_kills_process_group_and_respawns() {
+    let dir = TempDir::new().unwrap();
+    let script = write_mock_script(&dir);
+
+    let mut toml = stdio_toml(&script, false, 60_000);
+    toml.push_str("kill_on_cancel = true\n");
+    let cfg = McpConfig::from_toml_str(&toml).expect("parse kill_on_cancel config");
+    assert!(cfg.servers["mock_cad"].kill_on_cancel);
+
+    let secrets = Arc::new(MapSecretResolver::new().with_env("TEST_MCP_SECRET", "tok"));
+    let supervisor = McpSupervisor::with_secret_resolver(cfg, secrets).unwrap();
+    let recorder = Arc::new(RecordingEventSink::new());
+    supervisor.add_event_sink(Arc::clone(&recorder) as Arc<dyn harness_mcp::McpEventSink>);
+
+    supervisor.start_all().await.unwrap();
+    let first_pid = supervisor.server_pid("mock_cad").await.unwrap();
+
+    let pid_file = dir.path().join("cancel_grandchild.pid");
+    let pid_file_bg = pid_file.clone();
+    let cancel = CancellationToken::new();
+    let cancel_bg = cancel.clone();
+    let canceller = tokio::spawn(async move {
+        // Cancel only once the mock tool has actually spawned its grandchild.
+        for _ in 0..500 {
+            if std::fs::read_to_string(&pid_file_bg).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel_bg.cancel();
+    });
+
+    let started = Instant::now();
+    let res = supervisor
+        .call_tool(
+            ToolCallRequest::new(
+                "mock_cad",
+                "spawn_grandchild_and_sleep",
+                json!({
+                    "pid_file": pid_file.to_string_lossy(),
+                    "ignore_sigterm": true,
+                    "return_immediately": false
+                }),
+            ),
+            cancel,
+        )
+        .await;
+    let elapsed = started.elapsed();
+    canceller.await.unwrap();
+
+    assert!(matches!(res, Err(McpError::Cancelled { .. })));
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "kill_on_cancel teardown took too long: {elapsed:?}"
+    );
+
+    let grandchild_pid = wait_for_file_pid(&pid_file, Duration::from_secs(2)).await;
+    wait_for_grandchild_terminated(grandchild_pid, Duration::from_secs(5)).await;
+    wait_for_child_reaped(first_pid, Duration::from_secs(5)).await;
+    assert!(supervisor.server_pid("mock_cad").await.is_none());
+
+    // Next call must transparently respawn a fresh session and succeed.
+    let echo = supervisor
+        .call_tool(
+            ToolCallRequest::new("mock_cad", "echo", json!({ "text": "after-cancel" })),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("auto-respawn after kill_on_cancel");
+    assert_eq!(echo.result.content[0]["text"], "after-cancel");
+    let second_pid = supervisor.server_pid("mock_cad").await.unwrap();
+    assert_ne!(first_pid, second_pid, "respawn must create a fresh process");
+
+    let events = recorder.snapshot();
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        McpTransparencyEvent::ServerLifecycle {
+            state: harness_mcp::ServerLifecycleState::Stopped,
+            detail: Some(detail),
+            ..
+        } if detail.contains("kill_on_cancel")
+    )));
+
+    supervisor.shutdown_all().await.unwrap();
+    wait_for_child_reaped(second_pid, Duration::from_secs(5)).await;
+}

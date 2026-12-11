@@ -1,0 +1,97 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Stage5IntegrationGraderOutput",
+  "description": "Semantic Stage 5 audit output. Deterministic check outcomes are authoritative and may never be overridden by this grader.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "semantic_findings",
+    "suggested_routing",
+    "audit_summary_md"
+  ],
+  "properties": {
+    "semantic_findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "finding_id",
+          "owning_domain",
+          "severity",
+          "summary",
+          "recommended_action",
+          "decision_id"
+        ],
+        "properties": {
+          "finding_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "owning_domain": {
+            "type": "string",
+            "enum": ["system", "mechanical", "pcb", "software"]
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["passed", "warning", "failed"]
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1
+          },
+          "recommended_action": {
+            "type": "string",
+            "minLength": 1
+          },
+          "decision_id": {
+            "type": ["string", "null"]
+          }
+        }
+      }
+    },
+    "suggested_routing": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "target_domain",
+          "blocking_finding_ids",
+          "repair_brief_md"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "advance_to_master_packet",
+              "route_back_to_stage4",
+              "commit_engineering_waiver"
+            ]
+          },
+          "target_domain": {
+            "type": ["string", "null"],
+            "enum": ["system", "mechanical", "pcb", "software", null]
+          },
+          "blocking_finding_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "repair_brief_md": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "audit_summary_md": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

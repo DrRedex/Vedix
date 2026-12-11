@@ -495,6 +495,17 @@ impl McpHost for McpSupervisor {
     ) -> McpResult<ToolCallOutcome> {
         let cfg = self.get_server_config(&request.server_name)?.clone();
         let server_name = request.server_name.clone();
+
+        // Auto-(re)spawn: a `kill_on_cancel`/`kill_on_timeout` teardown removes the cached
+        // process handle, so the next call to the same server must transparently start a fresh one.
+        let needs_start = {
+            let guard = self.active.read().await;
+            !guard.contains_key(&server_name)
+        };
+        if needs_start {
+            McpHost::start_server(self, &server_name).await?;
+        }
+
         let (session, server_cancel) = {
             let guard = self.active.read().await;
             guard
@@ -518,8 +529,18 @@ impl McpHost for McpSupervisor {
             )
             .await;
 
-        if matches!(result, Err(McpError::Timeout { .. })) && cfg.kill_on_timeout {
-            // Remove from active map only if this exact timed-out session is still current
+        let kill_reason = match &result {
+            Err(McpError::Timeout { .. }) if cfg.kill_on_timeout => {
+                Some("killed after hard tool execution timeout")
+            }
+            Err(McpError::Cancelled { .. }) if cfg.kill_on_cancel => {
+                Some("killed after caller cancellation (kill_on_cancel)")
+            }
+            _ => None,
+        };
+
+        if let Some(reason) = kill_reason {
+            // Remove from active map only if this exact session is still current
             // (never clobbering a concurrent restart_server), and force-kill immediately.
             let was_active = {
                 let mut guard = self.active.write().await;
@@ -540,7 +561,7 @@ impl McpHost for McpSupervisor {
                 self.emit_lifecycle(
                     &server_name,
                     ServerLifecycleState::Stopped,
-                    Some("killed after hard tool execution timeout".to_owned()),
+                    Some(reason.to_owned()),
                 );
             }
         }

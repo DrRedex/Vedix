@@ -11,4 +11,23 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+blake3 = { workspace = true }
+chrono = { workspace = true }
 harness-core = { workspace = true }
+harness-llm = { workspace = true }
+harness-mcp = { workspace = true }
+harness-render = { workspace = true }
+nalgebra = { workspace = true }
+parry3d = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+async-trait = { workspace = true }

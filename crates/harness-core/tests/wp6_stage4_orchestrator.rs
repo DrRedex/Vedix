@@ -413,6 +413,23 @@ impl StageStorePort for MockStore {
         g.verifications.push(v.clone());
         Ok(v)
     }
+
+    async fn list_verifications_for_iteration(
+        &self,
+        iteration_id: IterationId,
+    ) -> Result<Vec<Verification>, OrchestratorError> {
+        let g = self.inner.lock().unwrap();
+        Ok(g
+            .verifications
+            .iter()
+            .filter(|v| {
+                g.artifacts
+                    .iter()
+                    .any(|a| a.id == v.artifact_id && a.iteration_id == iteration_id)
+            })
+            .cloned()
+            .collect())
+    }
 }
 
 fn valid_icd_v2_json() -> Value {

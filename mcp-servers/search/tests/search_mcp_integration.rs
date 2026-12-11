@@ -134,6 +134,7 @@ async fn search_mcp_stdio_exposes_all_tools_and_returns_normalized_citations_and
             startup_timeout_ms: Some(10_000),
             call_timeout_ms: Some(10_000),
             kill_on_timeout: true,
+            kill_on_cancel: false,
             transport: TransportConfig::Stdio {
                 command: bin_path.to_owned(),
                 args: Vec::new(),
@@ -293,6 +294,7 @@ async fn search_mcp_reports_degraded_on_partial_outage_and_error_on_total_outage
             startup_timeout_ms: Some(10_000),
             call_timeout_ms: Some(10_000),
             kill_on_timeout: true,
+            kill_on_cancel: false,
             transport: TransportConfig::Stdio {
                 command: bin_path.to_owned(),
                 args: Vec::new(),
@@ -366,6 +368,7 @@ async fn search_mcp_reports_degraded_on_partial_outage_and_error_on_total_outage
             startup_timeout_ms: Some(10_000),
             call_timeout_ms: Some(10_000),
             kill_on_timeout: true,
+            kill_on_cancel: false,
             transport: TransportConfig::Stdio {
                 command: bin_path.to_owned(),
                 args: Vec::new(),

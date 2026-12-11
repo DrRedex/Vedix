@@ -462,3 +462,104 @@ When the user edits a parametric source in WP2's Bottom Dock and clicks **Recomp
    - Ingest every returned `staging_path` artifact into BLAKE3 CAS (`origin_artifact_id` / `logical_name` preserved for iteration diffing).
    - Persist a `Verification` record tied to the new source/output artifact hash (`VerificationStatus::Passed`, `Warning`, or `Failed` based on real `erc_drc` / compiler outcome).
    - Update `state.active_viewport_artifact_id` to the newly compiled primary viewport artifact (`.glb`, `.kicad_pcb`, or `.svg`) and call `publish_snapshot` + `egui_ctx.request_repaint()`, hot-reloading WP4's `wgpu` viewport automatically.
+
+---
+
+## 10. WP7: Criticality-Routed Verification & Stage 5 Integration Grader
+
+This section locks the verification contracts implemented by `harness-verify` and the Tier 2 solver MCP. Units are never inferred: CAD/KiCad geometry stays in millimetres at the artifact boundary, while all physics and verification math is strict SI.
+
+### 10.1 Unit & Coordinate Standard
+
+1. **CAD/KiCad vs. physics units:**
+   - CAD and `.kicad_pcb` coordinates, enclosure/cavity dimensions, PCB outlines, keepouts, and mounting-hole/connector positions remain in **millimetres (`mm`)**.
+   - Physics/verification values are strict SI: `m`, `kg`, `s`, `K`, `Pa`, `W`, `N`, `A`, `V`.
+   - `harness_verify::MM_TO_M = 1.0e-3`; conversion happens only at the verification/solver boundary.
+   - Locked tolerances: `VERTEX_WELD_TOLERANCE_M = 1.0e-6` (1 micrometre), `CLEARANCE_EPSILON_M = 1.0e-5` (10 micrometres), and Stage 5 cavity/mounting-hole epsilon `1.0e-4 mm`.
+2. **`CrossDomainIcdV2` PCB → enclosure transform:**
+   - PCB local `[x_pcb, y_pcb, z_local]` maps to enclosure-global millimetres via:
+     `P_enc = R_z(theta_z) * R_y(theta_y) * R_x(theta_x) * [x_pcb, y_pcb, z_local]^T + pcb_origin_in_enclosure_mm`.
+   - The PCB component envelope uses `z_local ∈ [-max_component_height_bottom_mm, thickness_mm + max_component_height_top_mm]`.
+   - Mounting-hole transforms use `z_local = 0`.
+3. **Power-rail thresholds:**
+   - `utilization = sum_peak_current_a / max_current_a`.
+   - `<= 0.85` → `Passed`; `(0.85, 1.00]` → `Warning`; `> 1.00` → `Failed`.
+
+### 10.2 `ResourceScheduler` & MCP Cancellation
+
+1. **`ResourceLimits` defaults:**
+   - `max_solver_threads = max(1, available_parallelism - 2)` (`ResourceScheduler::recommended_solver_threads()`).
+   - `process_niceness = 10`; `max_memory_mib = 4096`; `wall_clock_timeout_ms = 300_000`.
+   - `llm_drain_timeout_ms = 15_000`; `max_concurrent_tier2_jobs = 1`.
+2. **Human gate & guard:**
+   - `ResourceScheduler::acquire_tier2(...)` checks `human_confirmed` **before** touching the semaphore or `LocalInferenceGate`.
+   - The RAII `SolverExecutionGuard` owns one semaphore permit plus an optional `LocalInferencePauseGuard`. Its field order drops the pause guard first, automatically resuming local inference, then releases the permit.
+   - Caller `override_limits` are validated and hardware-capped; the guard exposes the final `effective_limits()`.
+   - During `LocalInferenceGate` pause/drain, cancellation aborts the wait and releases both the pause hold and permit.
+3. **MCP cancellation/teardown:**
+   - `McpConfig::with_wp7_solver_server(...)` registers `solver` with `kill_on_timeout = true` and `kill_on_cancel = true`.
+   - A cancelled Tier 2 call tears down the entire solver process group (including `bwrap --new-session` descendants), reaps the child, invalidates the cached session, and transparently respawns on the next call.
+
+### 10.3 Tier 1 In-Process Rust Verifier (`harness-verify::tier1`)
+
+1. **Inputs/outputs:**
+   - `Tier1CheckInput { artifact_id, artifact_blake3_hash, meshes, min_clearance_m, analytical_checks, erc_drc_json }`.
+   - `VerificationReport { artifact_id, artifact_blake3_hash, tier, status, checks, mass_properties, colliding_triangles, min_inter_part_clearance_m, pcb_markers, report_md }`.
+   - `VerificationReport::to_collision_overlay()` preserves exact source-unit triangles; `VerificationReport::to_stage_verification_write()` produces the `StageVerificationWrite` persistence envelope.
+2. **Mesh mass properties:**
+   - `MeshMassPropertiesSi` reports `volume_m3`, `mass_kg`, and `center_of_gravity_m` as `Option`, and is `None` for non-watertight/open shells rather than fabricating values.
+   - Watertightness, manifoldness, winding consistency, boundary/non-manifold edge counts, and degenerate triangles are always reported.
+3. **Collision/PCB markers:**
+   - `CollidingTriangleRef` → `harness_render::CollisionOverlay` via `to_collision_overlay`.
+   - `evaluate_erc_drc()` returns `(VerificationCheckItem, Vec<harness_render::PcbMarker>)` with exact-millimetre marker positions.
+4. **Strict-SI analytical checks (`AnalyticalCheckKind`):**
+   - `CantileverBeamStress { tip_force_n, length_m, section_modulus_m3, yield_strength_pa, min_safety_factor }`
+   - `AxialLoad { axial_force_n, cross_section_area_m2, yield_strength_pa, min_safety_factor }`
+   - `EulerBuckling { compressive_force_n, youngs_modulus_pa, min_moment_of_inertia_m4, length_m, effective_length_factor_k, min_safety_factor }`
+   - `ThermalConductionConvection { power_dissipation_w, ambient_temp_k, max_junction_temp_k, conduction_thickness_m, thermal_conductivity_w_mk, conduction_area_m2, convection_h_w_m2k, convection_area_m2, min_temp_margin_k }`
+   - Non-finite, zero, negative, or physically nonsensical inputs fail with `VerifyError::InvalidInput`; boundary safety-factor comparisons are exact.
+5. **Fail-closed KiCad ERC/DRC:**
+   - Normalized ERC/DRC payloads must set `executed_with_kicad_cli == true`; `false` or missing forces `VerificationStatus::Failed`.
+   - Missing normalized counts are never defaulted to zero. Raw `kicad-cli` JSON (`violations`, `unconnected_items`, `sheets[]`) is parsed; unrecognized schemas fail with `VerifyError::InvalidInput`.
+
+### 10.4 Tier 2 Solver MCP (`mcp-servers/solver` + `harness-verify::tier2`)
+
+1. **MCP surface:**
+   - `solver_check_health` returns `{ ok, gmsh_available, ccx_available, ngspice_available, openfoam_available, bwrap_available, bwrap_path, allow_unsandboxed_dev, versions }`.
+   - `solver_run_simulation` takes `{ spec, staging_dir, colormap }` and returns `{ ok, backend, sandbox_mode, duration_ms, converged, summary_metrics_si, scalar_field, artifacts }`.
+   - Staged core artifacts are `solver_spec.json` and `solver.log`; FEA runs additionally stage `scalar_field.json`.
+2. **`SolverSpecV1`:**
+   - Strict `schema_version == "1.0"`, unknown-field rejection, finite/positive SI constants, `backend ∈ {calculix_structural, calculix_thermal, ngspice_transient, openfoam_cfd}`, `geometry_unit ∈ {mm, m}`, `max_threads >= 1`, `0 <= niceness <= 19`, `max_memory_mib > 0`, `timeout_ms > 0`.
+   - Rust mirror types: `SolverBackend`, `GeometryUnit`, `SolverGeometrySpec`, `SolverMaterialSpec`, `SolverBoundaryCondition`, `SolverThermalSpec`, `SolverSpiceSpec`, `SolverCfdSpec`, `SolverOutputSpec`, `SolverLimitsSpec`, and `SolverSpecV1`.
+3. **Sandbox/resource enforcement:**
+   - `run_in_sandbox(..., niceness, max_memory_mib, on_stderr_line)` applies `os.nice()` in `preexec_fn`, `RLIMIT_AS` headroom `max(max_memory_mib * 4, 16384) MiB`, and a real RSS monitor over the solver process group plus `bwrap` descendants every ~50 ms.
+   - Children run with `start_new_session=True`; timeout/RSS/exception teardown sends `SIGTERM`, waits `PROCESS_GROUP_GRACE_SEC = 0.5`, then `SIGKILL`, and reaps with `wait()`.
+   - Solver stderr is streamed live with `[gmsh]`, `[ccx]`, `[ngspice]`, or `[openfoam]` prefixes.
+4. **Result mapping:**
+   - `.frd` parsing is fixed-width and produces von Mises stress in Pa, displacement in m, and temperature in K.
+   - `.glb` traversal exactly matches `harness_render::cad::loader` (scene/node order, world transforms, triangle primitives, vertex order); `scalar_field.json` maps nodal results to every `.glb` vertex and emits `ScalarFieldOverlay` fields plus `field_name`.
+   - `scalar_field.json` is hard-capped at `MAX_STAGED_ARTIFACT_BYTES = 128 * 1024 * 1024`.
+   - `run_tier2_simulation()` acquires the scheduler guard first, clamps `spec.limits` to `guard.effective_limits()`, uses an isolated auto-deleted `TempDir`, fails closed on structured solver errors, canonicalizes and BLAKE3-verifies staged paths, validates expected mesh vertex counts, and persists artifacts/verifications when a `StageStorePort` is supplied.
+5. **Error codes:**
+   - `TOOLCHAIN_MISSING`, `INVALID_SPEC`, `MEMORY_LIMIT_EXCEEDED`, `NOT_IMPLEMENTED_BACKEND`, `TIMEOUT`, `SANDBOX_VIOLATION`, plus `KERNEL_ERROR` and `INTERNAL_ERROR` for execution failures. Solver errors are surfaced as `VerifyError::SolverFailed { code, message }`; missing binaries never produce a fake green result.
+
+### 10.5 Stage 5 Cross-Domain Integration Grader (`harness-verify::stage5`)
+
+1. **Mandatory zero-LLM deterministic checks** (`DeterministicCheckFinding { check_id, status, owning_domain, measured_si_or_mm, limit_si_or_mm, unit, message, evidence_json }`):
+   - `pcb_cavity_clearance` — transformed PCB envelope vs. `mechanical.enclosure_cavity_mm`, optional `parry3d` enclosure-mesh clearance; `Passed` iff `clearance_mm + 1e-4 >= min_clearance_mm` and no mesh collision.
+   - `mounting_hole_alignment` — transforms every PCB local hole, matches by ID or nearest unmatched mechanical hole, rejects unmatched/extra holes, and enforces `delta_mm <= max(tolerance_mm) + 1e-4` plus diameter consistency.
+   - `power_rail_budget` — validates finite positive `max_current_a` and non-negative consumer peaks, rejects undefined rail references, and applies the `0.85`/`1.00` thresholds.
+   - `hal_pinout_netlist_match` — parses `.kicad_pcb` nets and checks every `software.comms_protocols[].signal_nets`; when `repo_scaffold_zip_bytes` is supplied, inspects generated `icd_bindings`/`protocol` sources with a 4 MiB per-file and 64 MiB total decompressed cap. Without a scaffold it succeeds on the netlist check and records `"scaffold_zip_checked": false`.
+   - All parsing and geometry/collision math runs inside `tokio::task::spawn_blocking` with `CancellationToken` checks.
+2. **Semantic audit:**
+   - `run_stage5_integration_audit(input, llm, store, prompt_registry, cancel)` runs all deterministic checks before any LLM call.
+   - Only `filter_active_decisions(...)` entries are sent; superseded decisions and raw Stage 0–4 chat history are excluded, and `supersedes_decision_id` back-references are stripped from the prompt.
+   - The request uses `PromptKey::Stage5IntegrationGrader`, `StageLlmTaskHint::IntegrationGrading`, the ICD, and structured deterministic findings JSON; the response is validated against the registered `stage5_integration_grader_output_v1` schema.
+3. **Rust-authoritative boundary:**
+   - `Stage5AuditReport.overall_status = max_severity(deterministic_findings ∪ semantic_findings)` (`Failed > Warning > Passed`). The LLM can never upgrade a deterministic failure.
+   - If status is not `Failed`, `suggested_actions` includes `Stage5RoutingAction::AdvanceToMasterPacket`.
+   - Any failed finding emits `Stage5RoutingAction::RouteBackToStage4` grouped by `owning_domain` with blocking finding IDs and `repair_brief_md`; `AdvanceToMasterPacket` is never emitted alongside a failure.
+4. **Persistence and waivers:**
+   - With a store, the Markdown `ArtifactKind::IntegrationReport` is persisted, and one `Verification` per deterministic check is written with `CriticalityTier::Tier3Integration`; `Stage5AuditReport.verification_ids` contains their IDs.
+   - `WaiverRecord { engineer_rationale, approved_by, finding_ids, target_verification_id, target_artifact_id }` requires non-empty rationale/approver/findings and at least one target. `to_integration_waiver()` maps it to `IntegrationWaiver`; `apply_stage5_action(...)` commits a `Decision` at `Stage::IntegrationAudit` with `constraint_json = {"waiver": ...}`.
+   - A committed waiver is recognized by `Decision::valid_waivers()` and `StageFsm::validate_advance`, unlocking `Stage::IntegrationAudit` → `Stage::MasterPacket` only after failed Tier 3 verifications are covered.
