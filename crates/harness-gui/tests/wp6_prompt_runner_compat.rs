@@ -89,14 +89,14 @@ where
 
 #[test]
 fn desktop_wp6_bootstrap_loads_defaults_and_preserves_overrides() {
-    let virtual_ws = Path::new("/workspace/vedi_app");
+    let virtual_ws = Path::new("/workspace/vedix_app");
     let default_cfg = load_default_wp6_mcp_config(virtual_ws, None)
         .expect("default WP6 desktop MCP config must load");
 
     for (name, rel_dir, module) in [
-        ("cad", "mcp-servers/cad", "vedi_mcp_cad.server"),
-        ("eda", "mcp-servers/eda", "vedi_mcp_eda.server"),
-        ("sw", "mcp-servers/sw", "vedi_mcp_sw.server"),
+        ("cad", "mcp-servers/cad", "vedix_mcp_cad.server"),
+        ("eda", "mcp-servers/eda", "vedix_mcp_eda.server"),
+        ("sw", "mcp-servers/sw", "vedix_mcp_sw.server"),
     ] {
         let srv = default_cfg
             .servers

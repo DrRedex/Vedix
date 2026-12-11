@@ -78,7 +78,7 @@ All untrusted script execution (`cad` Python/CadQuery scripts and `eda` Python/K
 
 1. **Fail-Closed Default on Linux:**
    - On Linux (`sys.platform == "linux"`), if `bwrap` is missing, unreadable, or fails to initialize namespaces, the MCP server **must fail closed** with `error_code: "SANDBOX_VIOLATION"` and must **never** silently fall back to unsandboxed execution.
-   - Unsandboxed execution is permitted **only** when `VEDI_ALLOW_UNSANDBOXED_DEV=1` is explicitly set in the environment (intended solely for non-Linux hosts or nested container CI where user namespaces are unavailable).
+   - Unsandboxed execution is permitted **only** when `VEDIX_ALLOW_UNSANDBOXED_DEV=1` is explicitly set in the environment (intended solely for non-Linux hosts or nested container CI where user namespaces are unavailable).
    - Every tool response (success and error) must report `sandbox_mode`: `"bwrap"` or `"unsandboxed_dev_override"`.
 2. **Mandatory `bwrap` Invocation Flags:**
    ```text
@@ -111,9 +111,9 @@ All untrusted script execution (`cad` Python/CadQuery scripts and `eda` Python/K
      /opt/venv/bin/python /opt/runner/exec_job.py ...
    ```
    - `<job_tmp>/tmp`, `<job_tmp>/.config`, `<job_tmp>/.cache`, and `<job_tmp>/out` are pre-created by the trusted wrapper before invoking `bwrap`, ensuring OpenCASCADE, `cadquery`, and `kicad-cli` never fail when writing temp/config/cache files against a read-only `$HOME`.
-   - Workspace directories (`/home/faiz/Projects/Vedi`, `$HOME`, `staging_dir`) are **not** bound into the sandbox.
+   - Workspace directories (`/home/faiz/Projects/Vedix`, `$HOME`, `staging_dir`) are **not** bound into the sandbox.
 3. **Process & Resource Limits (`RLIMIT` + Wall-Clock):**
-   - Inside the `preexec_fn` launcher (`mcp-servers/common/src/vedi_mcp_common/sandbox.py`), set:
+   - Inside the `preexec_fn` launcher (`mcp-servers/common/src/vedix_mcp_common/sandbox.py`), set:
      - `RLIMIT_CPU`: `max(rlimit_cpu_sec, ((timeout_ms // 1000) + 5) * min(8, cpu_count))` (scaling CPU-seconds for multi-threaded C++ kernels like OpenCASCADE and `kicad-cli`, while the parent still kills the process group at exact wall-clock `timeout_ms`).
      - `RLIMIT_AS`: `2 GiB` for pure-Python untrusted scripts (`exec_eda_job.py`) and Graphviz `dot`; `4 GiB` for `kicad-cli` and `mmdc`; `8 GiB` for CadQuery/OpenCASCADE (`exec_cad_job.py`, paired with `MALLOC_ARENA_MAX=2` and `OMP_NUM_THREADS=2`).
      - `RLIMIT_FSIZE`: `256 MiB` per file; `RLIMIT_NOFILE`: `512`.

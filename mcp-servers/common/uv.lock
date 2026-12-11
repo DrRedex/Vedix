@@ -182,7 +182,7 @@ wheels = [
 ]
 
 [[package]]
-name = "vedi-mcp-common"
+name = "vedix-mcp-common"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [

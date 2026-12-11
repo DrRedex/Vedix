@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from vedi_mcp_common import ErrorCode, StagedFileSpec, ToolError
+from vedix_mcp_common import ErrorCode, StagedFileSpec, ToolError
 
 from .base import (
     AdapterOutcome,

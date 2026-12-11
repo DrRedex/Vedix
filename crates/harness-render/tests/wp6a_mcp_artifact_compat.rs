@@ -74,7 +74,7 @@ fn call_mcp_server(server_dir: &Path, module: &str, request_json_line: &str) -> 
 #[test]
 fn wp6a_mcp_outputs_load_cleanly_in_wp4_render_pipeline() {
     let root = repo_root();
-    let base_tmp = std::env::temp_dir().join(format!("vedi_wp6a_rust_compat_{}", std::process::id()));
+    let base_tmp = std::env::temp_dir().join(format!("vedix_wp6a_rust_compat_{}", std::process::id()));
     let _ = fs::remove_dir_all(&base_tmp);
     let cad_staging = base_tmp.join("cad");
     let eda_staging = base_tmp.join("eda");
@@ -112,7 +112,7 @@ def build(p: Params) -> cq.Assembly:
         json_escape(cad_src),
         json_escape(&cad_staging.to_string_lossy()),
     );
-    let cad_resp = call_mcp_server(&root.join("mcp-servers/cad"), "vedi_mcp_cad.server", &cad_req);
+    let cad_resp = call_mcp_server(&root.join("mcp-servers/cad"), "vedix_mcp_cad.server", &cad_req);
     if cad_resp.contains(r#""error_code":"SANDBOX_VIOLATION""#)
         && cad_resp.contains("Creating new namespace failed")
     {
@@ -215,7 +215,7 @@ def build(p: Params) -> dict:
         json_escape(eda_src),
         json_escape(&eda_staging.to_string_lossy()),
     );
-    let eda_resp = call_mcp_server(&root.join("mcp-servers/eda"), "vedi_mcp_eda.server", &eda_req);
+    let eda_resp = call_mcp_server(&root.join("mcp-servers/eda"), "vedix_mcp_eda.server", &eda_req);
     assert!(
         eda_resp.contains(r#""isError":false"#),
         "EDA compile failed: {eda_resp}"
@@ -245,7 +245,7 @@ def build(p: Params) -> dict:
         json_escape(dot_src),
         json_escape(&sw_staging.to_string_lossy()),
     );
-    let sw_resp = call_mcp_server(&root.join("mcp-servers/sw"), "vedi_mcp_sw.server", &sw_req);
+    let sw_resp = call_mcp_server(&root.join("mcp-servers/sw"), "vedix_mcp_sw.server", &sw_req);
     assert!(
         sw_resp.contains(r#""isError":false"#),
         "SW SVG render failed: {sw_resp}"

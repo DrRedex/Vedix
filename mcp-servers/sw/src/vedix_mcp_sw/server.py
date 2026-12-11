@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from vedi_mcp_common import (
+from vedix_mcp_common import (
     ErrorCode,
     StagedFileSpec,
     StdioMcpServer,
@@ -22,7 +22,7 @@ from vedi_mcp_common import (
     make_success_result,
     stage_artifacts,
 )
-from vedi_mcp_common.staging import validate_staging_dir
+from vedix_mcp_common.staging import validate_staging_dir
 
 from .diagram_svg import detect_dot, detect_mmdc, render_diagram_to_out
 from .icd_validator import validate_icd_and_openapi_payload
@@ -65,7 +65,7 @@ def _handle_check_health(_args: dict[str, Any]) -> dict[str, Any]:
             "mmdc_path": mmdc_path,
             "bwrap_available": bwrap_path is not None,
             "bwrap_path": bwrap_path,
-            "allow_unsandboxed_dev": os.environ.get("VEDI_ALLOW_UNSANDBOXED_DEV") == "1",
+            "allow_unsandboxed_dev": os.environ.get("VEDIX_ALLOW_UNSANDBOXED_DEV") == "1",
         }
     )
 
@@ -83,7 +83,7 @@ def _handle_validate_icd_and_openapi(args: dict[str, Any]) -> dict[str, Any]:
         extra_json_schemas=extra_schemas,
     )
 
-    job_tmp = Path(tempfile.mkdtemp(prefix="vedi_sw_icd_"))
+    job_tmp = Path(tempfile.mkdtemp(prefix="vedix_sw_icd_"))
     try:
         out_dir = job_tmp / "out"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -150,7 +150,7 @@ def _handle_render_diagram_svg(args: dict[str, Any]) -> dict[str, Any]:
     staging_dir = validate_staging_dir(args.get("staging_dir", ""))
     timeout_ms = int(args.get("timeout_ms", 15_000))
 
-    job_tmp = Path(tempfile.mkdtemp(prefix="vedi_sw_svg_"))
+    job_tmp = Path(tempfile.mkdtemp(prefix="vedix_sw_svg_"))
     try:
         renderer_used, w_px, h_px, sb_mode = render_diagram_to_out(
             source=source,
@@ -211,7 +211,7 @@ def _handle_generate_scaffold(args: dict[str, Any]) -> dict[str, Any]:
         extra_json_schemas=None,
     )
 
-    job_tmp = Path(tempfile.mkdtemp(prefix="vedi_sw_scf_"))
+    job_tmp = Path(tempfile.mkdtemp(prefix="vedix_sw_scf_"))
     try:
         out_dir = job_tmp / "out"
         manifest = generate_scaffold_to_out(
@@ -264,7 +264,7 @@ def _handle_generate_scaffold(args: dict[str, Any]) -> dict[str, Any]:
 
 def create_server() -> StdioMcpServer:
     return StdioMcpServer(
-        server_name="vedi-mcp-sw",
+        server_name="vedix-mcp-sw",
         server_version="0.1.0",
         tools=[
             ToolDefinition(

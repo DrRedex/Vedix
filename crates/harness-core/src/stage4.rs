@@ -279,7 +279,7 @@ where
     M: StageMcpPort + ?Sized,
 {
     let staging_temp = tempfile::Builder::new()
-        .prefix("vedi_stage_")
+        .prefix("vedix_stage_")
         .tempdir()
         .map_err(|err| OrchestratorError::Store(format!("failed creating staging_dir: {err}")))?;
     let staging_root = std::fs::canonicalize(staging_temp.path()).map_err(|err| {

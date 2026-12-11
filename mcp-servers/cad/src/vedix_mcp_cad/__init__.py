@@ -1,4 +1,4 @@
-"""Vedi WP6 parametric KiCad S-expression + kicad-cli MCP server."""
+"""Vedix WP6 CadQuery/OpenCASCADE MCP server."""
 
 from .server import create_server, main
 

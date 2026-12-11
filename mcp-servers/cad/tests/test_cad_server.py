@@ -52,7 +52,7 @@ def build_interfaces(p: Params) -> list[dict]:
 def _rpc_session(requests: list[dict]) -> list[dict]:
     payload = "\n".join(json.dumps(r) for r in requests) + "\n"
     proc = subprocess.run(
-        [sys.executable, "-m", "vedi_mcp_cad.server"],
+        [sys.executable, "-m", "vedix_mcp_cad.server"],
         cwd=str(SERVER_ROOT),
         input=payload,
         capture_output=True,
@@ -150,7 +150,7 @@ def test_cad_missing_params_and_kernel_error_and_sandbox_escapes(tmp_path: Path)
     assert not marker.exists()
 
     # 2. Write outside /work (/tmp host marker must remain absent)
-    host_probe = Path(f"/tmp/vedi_cad_escape_{uuid.uuid4().hex}")
+    host_probe = Path(f"/tmp/vedix_cad_escape_{uuid.uuid4().hex}")
     write_outside_script = f'''from dataclasses import dataclass
 from pathlib import Path
 import cadquery as cq
@@ -182,7 +182,7 @@ class Params:
     s: float = 10.0
 
 PARAMS = Params()
-data = Path("/home/faiz/Projects/Vedi/CONTRACTS.md").read_text()
+data = Path("/home/faiz/Projects/Vedix/CONTRACTS.md").read_text()
 result = cq.Workplane("XY").box(len(data), 10.0, 10.0)
 '''
     r3 = _rpc_session([{

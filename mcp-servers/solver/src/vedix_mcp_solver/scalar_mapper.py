@@ -21,7 +21,7 @@ import struct
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from vedi_mcp_common import ErrorCode, ToolError
+from vedix_mcp_common import ErrorCode, ToolError
 
 MAX_SCALAR_FIELD_BYTES = 128 * 1024 * 1024
 

@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from vedi_mcp_common import (
+from vedix_mcp_common import (
     ErrorCode,
     StagedFileSpec,
     StdioMcpServer,
@@ -22,7 +22,7 @@ from vedi_mcp_common import (
     run_in_sandbox,
     stage_artifacts,
 )
-from vedi_mcp_common.staging import validate_staging_dir
+from vedix_mcp_common.staging import validate_staging_dir
 
 from .kicad_cli import (
     detect_kicad_cli,
@@ -61,7 +61,7 @@ def _handle_check_health(_args: dict[str, Any]) -> dict[str, Any]:
             "kicad_cli_version": ver,
             "bwrap_available": bwrap_path is not None,
             "bwrap_path": bwrap_path,
-            "allow_unsandboxed_dev": os.environ.get("VEDI_ALLOW_UNSANDBOXED_DEV") == "1",
+            "allow_unsandboxed_dev": os.environ.get("VEDIX_ALLOW_UNSANDBOXED_DEV") == "1",
         }
     )
 
@@ -123,7 +123,7 @@ def _handle_compile_board(args: dict[str, Any]) -> dict[str, Any]:
 
     patched_source, resolved_params = apply_overrides_to_source(source_code, overrides)
 
-    job_tmp = Path(tempfile.mkdtemp(prefix="vedi_eda_job_"))
+    job_tmp = Path(tempfile.mkdtemp(prefix="vedix_eda_job_"))
     try:
         in_dir = job_tmp / "in"
         out_dir = job_tmp / "out"
@@ -293,7 +293,7 @@ def _handle_run_erc_drc(args: dict[str, Any]) -> dict[str, Any]:
     timeout_ms = int(args.get("timeout_ms", 30_000))
     logical_name = "board"
 
-    job_tmp = Path(tempfile.mkdtemp(prefix="vedi_eda_chk_"))
+    job_tmp = Path(tempfile.mkdtemp(prefix="vedix_eda_chk_"))
     try:
         out_dir = job_tmp / "out"
         (job_tmp / "in").mkdir(parents=True, exist_ok=True)
@@ -345,7 +345,7 @@ def _handle_run_erc_drc(args: dict[str, Any]) -> dict[str, Any]:
 
 def create_server() -> StdioMcpServer:
     return StdioMcpServer(
-        server_name="vedi-mcp-eda",
+        server_name="vedix-mcp-eda",
         server_version="0.1.0",
         tools=[
             ToolDefinition(

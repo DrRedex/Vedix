@@ -1,4 +1,4 @@
-"""Adversarial tests for `vedi-mcp-solver` and the shared sandbox guardrails."""
+"""Adversarial tests for `vedix-mcp-solver` and the shared sandbox guardrails."""
 
 from __future__ import annotations
 
@@ -14,16 +14,16 @@ from pathlib import Path
 
 import pytest
 
-import vedi_mcp_common.sandbox as sandbox_module
-from vedi_mcp_common import ErrorCode, StagedFileSpec, ToolError, run_in_sandbox
-from vedi_mcp_solver import server
-from vedi_mcp_solver.adapters.base import AdapterOutcome, stage_outputs
-from vedi_mcp_solver.adapters.calculix import CalculiXAdapter, build_bc_node_sets
-from vedi_mcp_solver.adapters.ngspice import NgspiceAdapter
-from vedi_mcp_solver.adapters.openfoam import OpenFoamAdapter
-from vedi_mcp_solver.frd import parse_frd_text
-from vedi_mcp_solver.scalar_mapper import map_nodal_scalars_to_glb, parse_glb_positions
-from vedi_mcp_solver.spec import SolverSpecV1
+import vedix_mcp_common.sandbox as sandbox_module
+from vedix_mcp_common import ErrorCode, StagedFileSpec, ToolError, run_in_sandbox
+from vedix_mcp_solver import server
+from vedix_mcp_solver.adapters.base import AdapterOutcome, stage_outputs
+from vedix_mcp_solver.adapters.calculix import CalculiXAdapter, build_bc_node_sets
+from vedix_mcp_solver.adapters.ngspice import NgspiceAdapter
+from vedix_mcp_solver.adapters.openfoam import OpenFoamAdapter
+from vedix_mcp_solver.frd import parse_frd_text
+from vedix_mcp_solver.scalar_mapper import map_nodal_scalars_to_glb, parse_glb_positions
+from vedix_mcp_solver.spec import SolverSpecV1
 
 
 def _limits(**overrides) -> dict:
@@ -313,7 +313,7 @@ def test_zero_node_bc_fails_closed_as_invalid_spec() -> None:
     assert "0 mesh nodes" in exc.value.message
 
     # The guard fires before any solver subprocess could be started.
-    import vedi_mcp_solver.adapters.calculix as calculix_module
+    import vedix_mcp_solver.adapters.calculix as calculix_module
 
     called = {"value": False}
 
@@ -382,7 +382,7 @@ def _run_sandbox_dev(
     max_memory_mib: int | None,
     on_stderr_line,
 ):
-    monkeypatch.setenv("VEDI_ALLOW_UNSANDBOXED_DEV", "1")
+    monkeypatch.setenv("VEDIX_ALLOW_UNSANDBOXED_DEV", "1")
     monkeypatch.setattr(sandbox_module, "detect_bwrap", lambda: None)
     return run_in_sandbox(
         cmd_inside=[sys.executable, str(script)],

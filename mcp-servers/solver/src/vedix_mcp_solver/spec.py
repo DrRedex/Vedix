@@ -1,4 +1,4 @@
-"""Strict SI `SolverSpecV1` validator for the Vedi Tier 2 solver MCP server.
+"""Strict SI `SolverSpecV1` validator for the Vedix Tier 2 solver MCP server.
 
 The validator is intentionally fail-closed: unknown fields, unit-ambiguous values, non-finite
 numbers, non-positive physical constants, and unsafe relative filenames are rejected with
@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from vedi_mcp_common import ErrorCode, ToolError
+from vedix_mcp_common import ErrorCode, ToolError
 
 SCHEMA_VERSION = "1.0"
 

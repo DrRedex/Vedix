@@ -112,7 +112,7 @@ wheels = [
 ]
 
 [[package]]
-name = "vedi-mcp-common"
+name = "vedix-mcp-common"
 version = "0.1.0"
 source = { directory = "../common" }
 dependencies = [
@@ -126,11 +126,11 @@ requires-dist = [{ name = "blake3", specifier = ">=0.4.1" }]
 dev = [{ name = "pytest", specifier = ">=8.0" }]
 
 [[package]]
-name = "vedi-mcp-solver"
+name = "vedix-mcp-solver"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "vedi-mcp-common" },
+    { name = "vedix-mcp-common" },
 ]
 
 [package.dev-dependencies]
@@ -139,7 +139,7 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vedi-mcp-common", directory = "../common" }]
+requires-dist = [{ name = "vedix-mcp-common", directory = "../common" }]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=8.0" }]

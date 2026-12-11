@@ -103,11 +103,11 @@ impl OrchestrationPorts {
 }
 
 /// Resolves the workspace/application root containing `mcp-servers/cad`, without hardcoded
-/// developer home paths. Checks `VEDI_WORKSPACE_ROOT` / `HARNESS_WORKSPACE_ROOT`, then walks
+/// developer home paths. Checks `VEDIX_WORKSPACE_ROOT` / `HARNESS_WORKSPACE_ROOT`, then walks
 /// ancestors of `current_dir()` and `current_exe()`, falling back to `current_dir()`.
 #[must_use]
 pub fn resolve_workspace_root() -> PathBuf {
-    for var in ["VEDI_WORKSPACE_ROOT", "HARNESS_WORKSPACE_ROOT"] {
+    for var in ["VEDIX_WORKSPACE_ROOT", "HARNESS_WORKSPACE_ROOT"] {
         if let Some(raw) = std::env::var_os(var) {
             let p = PathBuf::from(raw);
             if !p.as_os_str().is_empty() {

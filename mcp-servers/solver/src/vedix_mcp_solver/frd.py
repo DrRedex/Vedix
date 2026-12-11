@@ -11,7 +11,7 @@ import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from vedi_mcp_common import ErrorCode, ToolError
+from vedix_mcp_common import ErrorCode, ToolError
 
 _VALUE_WIDTH = 12
 _NODE_ID_START = 3

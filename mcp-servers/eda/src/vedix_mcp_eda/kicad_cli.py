@@ -10,11 +10,11 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from vedi_mcp_common import ErrorCode, ToolError, run_in_sandbox
+from vedix_mcp_common import ErrorCode, ToolError, run_in_sandbox
 
 
 def detect_kicad_cli() -> str | None:
-    override = os.environ.get("VEDI_KICAD_CLI_PATH")
+    override = os.environ.get("VEDIX_KICAD_CLI_PATH")
     if override is not None:
         return override if (override and Path(override).exists()) else None
     return shutil.which("kicad-cli")

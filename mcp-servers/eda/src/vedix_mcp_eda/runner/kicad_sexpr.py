@@ -9,7 +9,7 @@ from typing import Any
 
 
 def _det_uuid(seed: str) -> str:
-    return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"vedi.eda:{seed}"))
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"vedix.eda:{seed}"))
 
 
 def _q(val: str) -> str:
@@ -88,7 +88,7 @@ class SilkGraphic:
 
 @dataclass
 class BoardDesign:
-    board_name: str = "vedi_board"
+    board_name: str = "vedix_board"
     outline_polygon_mm: list[tuple[float, float]] = field(
         default_factory=lambda: [(0.0, 0.0), (60.0, 0.0), (60.0, 40.0), (0.0, 40.0)]
     )
@@ -141,7 +141,7 @@ def normalize_board_design(raw: BoardDesign | dict[str, Any], default_name: str)
             ComponentSpec(
                 ref_des=str(c["ref_des"]),
                 value=str(c.get("value", "")),
-                footprint=str(c.get("footprint", "Vedi:Generic")),
+                footprint=str(c.get("footprint", "Vedix:Generic")),
                 x_mm=float(c["x_mm"]),
                 y_mm=float(c["y_mm"]),
                 rotation_deg=float(c.get("rotation_deg", 0.0)),
@@ -281,7 +281,7 @@ def emit_kicad_pcb(design: BoardDesign) -> str:
     lines: list[str] = [
         "(kicad_pcb",
         "  (version 20240108)",
-        '  (generator "vedi_eda")',
+        '  (generator "vedix_eda")',
         '  (generator_version "8.0")',
         f"  (general (thickness {design.thickness_mm:.3f}))",
         '  (paper "A4")',
@@ -426,7 +426,7 @@ def emit_kicad_sch(design: BoardDesign) -> str:
     lines: list[str] = [
         "(kicad_sch",
         "  (version 20250610)",
-        '  (generator "vedi_eda")',
+        '  (generator "vedix_eda")',
         '  (generator_version "8.0")',
         f"  (uuid {_q(root_uuid)})",
         '  (paper "A3")',
@@ -470,7 +470,7 @@ def emit_kicad_sch(design: BoardDesign) -> str:
         ])
 
     for comp in design.components:
-        sym_id = f"Vedi:{comp.ref_des}"
+        sym_id = f"Vedix:{comp.ref_des}"
         pin_count = max(1, len(comp.pins))
         half_h = max(2.54, math.ceil(pin_count / 2) * 2.54 + 1.27)
         half_w = 5.08
@@ -533,7 +533,7 @@ def emit_kicad_sch(design: BoardDesign) -> str:
 
         lines.extend([
             "  (symbol",
-            f'    (lib_id {_q(f"Vedi:{comp.ref_des}")})',
+            f'    (lib_id {_q(f"Vedix:{comp.ref_des}")})',
             f"    (at {sx:.3f} {sy:.3f} 0)",
             "    (unit 1)",
             "    (exclude_from_sim no)",

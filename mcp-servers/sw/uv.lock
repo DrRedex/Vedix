@@ -786,7 +786,7 @@ wheels = [
 ]
 
 [[package]]
-name = "vedi-mcp-common"
+name = "vedix-mcp-common"
 version = "0.1.0"
 source = { directory = "../common" }
 dependencies = [
@@ -800,14 +800,14 @@ requires-dist = [{ name = "blake3", specifier = ">=0.4.1" }]
 dev = [{ name = "pytest", specifier = ">=8.0" }]
 
 [[package]]
-name = "vedi-mcp-sw"
+name = "vedix-mcp-sw"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "jsonschema" },
     { name = "openapi-spec-validator" },
     { name = "pyyaml" },
-    { name = "vedi-mcp-common" },
+    { name = "vedix-mcp-common" },
 ]
 
 [package.dev-dependencies]
@@ -820,7 +820,7 @@ requires-dist = [
     { name = "jsonschema", specifier = ">=4.20.0" },
     { name = "openapi-spec-validator", specifier = ">=0.7.1" },
     { name = "pyyaml", specifier = ">=6.0.1" },
-    { name = "vedi-mcp-common", directory = "../common" },
+    { name = "vedix-mcp-common", directory = "../common" },
 ]
 
 [package.metadata.requires-dev]

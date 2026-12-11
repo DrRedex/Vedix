@@ -215,7 +215,7 @@ impl Default for SolverLimitsSpec {
     }
 }
 
-/// Strongly typed strict-SI `SolverSpecV1` matching `mcp-servers/solver/src/vedi_mcp_solver/spec.py`.
+/// Strongly typed strict-SI `SolverSpecV1` matching `mcp-servers/solver/src/vedix_mcp_solver/spec.py`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SolverSpecV1 {

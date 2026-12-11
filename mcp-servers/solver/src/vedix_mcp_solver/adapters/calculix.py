@@ -6,7 +6,7 @@ import shlex
 from pathlib import Path
 from typing import Any, Iterable
 
-from vedi_mcp_common import ErrorCode, StagedFileSpec, ToolError
+from vedix_mcp_common import ErrorCode, StagedFileSpec, ToolError
 
 from ..frd import parse_frd_file
 from ..scalar_mapper import map_nodal_scalars_to_glb, write_scalar_field_json

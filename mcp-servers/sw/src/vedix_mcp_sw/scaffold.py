@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from vedi_mcp_common import ErrorCode, ToolError
+from vedix_mcp_common import ErrorCode, ToolError
 
 FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 SUPPORTED_STACKS = frozenset({

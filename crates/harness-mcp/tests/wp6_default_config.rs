@@ -12,9 +12,9 @@ fn default_wp6_servers_resolve_relative_to_workspace_without_hardcoded_home_path
         .expect("default WP6 MCP config must validate cleanly");
 
     let expected = [
-        ("cad", "mcp-servers/cad", "vedi_mcp_cad.server"),
-        ("eda", "mcp-servers/eda", "vedi_mcp_eda.server"),
-        ("sw", "mcp-servers/sw", "vedi_mcp_sw.server"),
+        ("cad", "mcp-servers/cad", "vedix_mcp_cad.server"),
+        ("eda", "mcp-servers/eda", "vedix_mcp_eda.server"),
+        ("sw", "mcp-servers/sw", "vedix_mcp_sw.server"),
     ];
 
     assert_eq!(cfg.servers.len(), 3);

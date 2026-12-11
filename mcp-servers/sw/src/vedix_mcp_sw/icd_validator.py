@@ -12,13 +12,13 @@ import yaml
 from jsonschema import Draft7Validator
 from openapi_spec_validator import validate as validate_openapi
 
-from vedi_mcp_common import ErrorCode, ToolError
+from vedix_mcp_common import ErrorCode, ToolError
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 def _load_icd_v2_schema() -> dict[str, Any]:
-    override = os.environ.get("VEDI_ICD_V2_SCHEMA_PATH")
+    override = os.environ.get("VEDIX_ICD_V2_SCHEMA_PATH")
     schema_path = (
         Path(override)
         if override

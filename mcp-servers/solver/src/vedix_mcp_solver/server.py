@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from vedi_mcp_common import (
+from vedix_mcp_common import (
     ErrorCode,
     StagedFileSpec,
     StdioMcpServer,
@@ -21,7 +21,7 @@ from vedi_mcp_common import (
     make_success_result,
     stage_artifacts,
 )
-from vedi_mcp_common.staging import validate_staging_dir
+from vedix_mcp_common.staging import validate_staging_dir
 
 from .adapters import (
     CalculiXAdapter,
@@ -141,7 +141,7 @@ def _handle_check_health(_args: dict[str, Any]) -> dict[str, Any]:
             "openfoam_available": openfoam["openfoam_available"],
             "bwrap_available": bwrap_path is not None,
             "bwrap_path": bwrap_path,
-            "allow_unsandboxed_dev": os.environ.get("VEDI_ALLOW_UNSANDBOXED_DEV") == "1",
+            "allow_unsandboxed_dev": os.environ.get("VEDIX_ALLOW_UNSANDBOXED_DEV") == "1",
             "versions": versions,
         }
     )
@@ -156,7 +156,7 @@ def _handle_run_simulation(args: dict[str, Any]) -> dict[str, Any]:
     staging_dir = validate_staging_dir(args.get("staging_dir", ""))
     adapter = get_adapter(spec["backend"])
 
-    job_tmp = Path(tempfile.mkdtemp(prefix="vedi_solver_job_"))
+    job_tmp = Path(tempfile.mkdtemp(prefix="vedix_solver_job_"))
     try:
         in_dir = job_tmp / "in"
         out_dir = job_tmp / "out"

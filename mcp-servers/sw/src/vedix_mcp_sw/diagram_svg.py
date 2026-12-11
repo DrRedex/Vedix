@@ -10,7 +10,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from vedi_mcp_common import ErrorCode, ToolError, run_in_sandbox
+from vedix_mcp_common import ErrorCode, ToolError, run_in_sandbox
 
 _DIM_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([a-z%]*)\s*$", re.IGNORECASE)
 _UNIT_TO_PX = {
@@ -25,14 +25,14 @@ _UNIT_TO_PX = {
 
 
 def detect_dot() -> str | None:
-    override = os.environ.get("VEDI_DOT_PATH")
+    override = os.environ.get("VEDIX_DOT_PATH")
     if override is not None:
         return override if (override and Path(override).exists()) else None
     return shutil.which("dot")
 
 
 def detect_mmdc() -> str | None:
-    override = os.environ.get("VEDI_MMDC_PATH")
+    override = os.environ.get("VEDIX_MMDC_PATH")
     if override is not None:
         return override if (override and Path(override).exists()) else None
     return shutil.which("mmdc")

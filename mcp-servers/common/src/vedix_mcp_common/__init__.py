@@ -1,4 +1,4 @@
-"""Shared infrastructure for Vedi WP6 MCP servers."""
+"""Shared infrastructure for Vedix WP6 MCP servers."""
 
 from .errors import ErrorCode, ToolError, make_error_result, make_success_result, truncate_utf8
 from .jsonrpc import PROTOCOL_VERSION, StdioMcpServer, ToolDefinition

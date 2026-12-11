@@ -37,7 +37,7 @@ def detect_bwrap() -> str | None:
 
 
 def _allow_unsandboxed_dev() -> bool:
-    return os.environ.get("VEDI_ALLOW_UNSANDBOXED_DEV") == "1"
+    return os.environ.get("VEDIX_ALLOW_UNSANDBOXED_DEV") == "1"
 
 
 def _validate_guardrail_args(niceness: int, max_memory_mib: int | None) -> None:
@@ -423,13 +423,13 @@ def _run_subprocess_guarded(
     stdout_thread = threading.Thread(
         target=_pump_stream,
         args=(proc.stdout, stdout_parts, None),
-        name="vedi-sandbox-stdout",
+        name="vedix-sandbox-stdout",
         daemon=True,
     )
     stderr_thread = threading.Thread(
         target=_pump_stream,
         args=(proc.stderr, stderr_parts, on_stderr_line),
-        name="vedi-sandbox-stderr",
+        name="vedix-sandbox-stderr",
         daemon=True,
     )
     stdout_thread.start()
@@ -577,7 +577,7 @@ def run_in_sandbox(
                         message="bubblewrap failed to initialize sandbox namespaces",
                         traceback=stderr,
                         repair_hints=[
-                            "Ensure unprivileged user namespaces are enabled on this Linux host (or set VEDI_ALLOW_UNSANDBOXED_DEV=1 in nested CI only)."
+                            "Ensure unprivileged user namespaces are enabled on this Linux host (or set VEDIX_ALLOW_UNSANDBOXED_DEV=1 in nested CI only)."
                         ],
                         sandbox_mode="none",
                     )
@@ -592,11 +592,11 @@ def run_in_sandbox(
     elif not allow_dev:
         raise ToolError(
             error_code=ErrorCode.SANDBOX_VIOLATION,
-            message=f"Fail-closed bwrap sandbox is unsupported on platform `{sys.platform}` without VEDI_ALLOW_UNSANDBOXED_DEV=1",
+            message=f"Fail-closed bwrap sandbox is unsupported on platform `{sys.platform}` without VEDIX_ALLOW_UNSANDBOXED_DEV=1",
             sandbox_mode="none",
         )
 
-    # Explicit dev override path (never reached on Linux unless VEDI_ALLOW_UNSANDBOXED_DEV=1).
+    # Explicit dev override path (never reached on Linux unless VEDIX_ALLOW_UNSANDBOXED_DEV=1).
     mapped_cmd = []
     for arg in cmd_inside:
         if arg.startswith("/opt/venv/"):

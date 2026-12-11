@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from vedi_mcp_common import (
+from vedix_mcp_common import (
     ErrorCode,
     StagedFileSpec,
     StdioMcpServer,
@@ -23,7 +23,7 @@ from vedi_mcp_common import (
     run_in_sandbox,
     stage_artifacts,
 )
-from vedi_mcp_common.staging import validate_staging_dir
+from vedix_mcp_common.staging import validate_staging_dir
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 RUNNER_DIR = PACKAGE_ROOT / "runner"
@@ -85,7 +85,7 @@ def _handle_check_health(_args: dict[str, Any]) -> dict[str, Any]:
             "ocp_version": ocp_ver,
             "bwrap_available": bwrap_path is not None,
             "bwrap_path": bwrap_path,
-            "allow_unsandboxed_dev": os.environ.get("VEDI_ALLOW_UNSANDBOXED_DEV") == "1",
+            "allow_unsandboxed_dev": os.environ.get("VEDIX_ALLOW_UNSANDBOXED_DEV") == "1",
             "supported_export_formats": ["step", "stl", "3mf", "glb"],
         }
     )
@@ -134,7 +134,7 @@ def _handle_compile_parametric(args: dict[str, Any]) -> dict[str, Any]:
 
     patched_source, resolved_params = apply_overrides_to_source(source_code, overrides)
 
-    job_tmp = Path(tempfile.mkdtemp(prefix="vedi_cad_job_"))
+    job_tmp = Path(tempfile.mkdtemp(prefix="vedix_cad_job_"))
     try:
         in_dir = job_tmp / "in"
         out_dir = job_tmp / "out"
@@ -240,7 +240,7 @@ def _handle_compile_parametric(args: dict[str, Any]) -> dict[str, Any]:
 
 def create_server() -> StdioMcpServer:
     return StdioMcpServer(
-        server_name="vedi-mcp-cad",
+        server_name="vedix-mcp-cad",
         server_version="0.1.0",
         tools=[
             ToolDefinition(

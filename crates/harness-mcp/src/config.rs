@@ -70,9 +70,9 @@ impl McpConfig {
     pub fn with_wp6_servers(mut self, workspace_root: impl AsRef<Path>) -> Self {
         let root = workspace_root.as_ref();
         let specs = [
-            ("cad", "mcp-servers/cad", "vedi_mcp_cad.server", 60_000),
-            ("eda", "mcp-servers/eda", "vedi_mcp_eda.server", 60_000),
-            ("sw", "mcp-servers/sw", "vedi_mcp_sw.server", 30_000),
+            ("cad", "mcp-servers/cad", "vedix_mcp_cad.server", 60_000),
+            ("eda", "mcp-servers/eda", "vedix_mcp_eda.server", 60_000),
+            ("sw", "mcp-servers/sw", "vedix_mcp_sw.server", 30_000),
         ];
 
         for (name, rel_dir, module, timeout_ms) in specs {
@@ -104,7 +104,7 @@ impl McpConfig {
 
     /// Inserts the WP7 Tier 2 `solver` stdio MCP server configuration if not already set.
     ///
-    /// Registers `mcp-servers/solver/.venv/bin/python -m vedi_mcp_solver.server` with
+    /// Registers `mcp-servers/solver/.venv/bin/python -m vedix_mcp_solver.server` with
     /// `kill_on_timeout = true` and `kill_on_cancel = true` so that heavy Gmsh/CalculiX/ngspice
     /// process groups are torn down when a Tier 2 job times out or is cancelled.
     #[must_use]
@@ -124,7 +124,7 @@ impl McpConfig {
                 kill_on_cancel: true,
                 transport: TransportConfig::Stdio {
                     command: python_bin.to_string_lossy().into_owned(),
-                    args: vec!["-m".to_owned(), "vedi_mcp_solver.server".to_owned()],
+                    args: vec!["-m".to_owned(), "vedix_mcp_solver.server".to_owned()],
                     cwd: Some(server_dir),
                     env: BTreeMap::new(),
                     env_secrets: BTreeMap::new(),

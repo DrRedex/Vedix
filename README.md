@@ -5,13 +5,13 @@
 [![Safety](https://img.shields.io/badge/unsafe__code-forbid-brightgreen.svg)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-lightgrey.svg)](Cargo.toml)
 
-**Vedi** (`eng-harness`) is a pure-Rust, local-first multi-domain engineering workbench that guides hardware and mechatronic designs from raw idea to an offline-compiled Master Engineering Packet. It combines a 60 FPS native desktop GUI (`eframe`/`egui` + `wgpu`), a 7-stage human-gated orchestration pipeline, hybrid local/cloud LLM routing, sandboxed Model Context Protocol (MCP) tool bridges for CAD/EDA/Software/Solvers, and embedded Typst PDF compilation.
+**Vedix** (`eng-harness`) is a pure-Rust, local-first multi-domain engineering workbench that guides hardware and mechatronic designs from raw idea to an offline-compiled Master Engineering Packet. It combines a 60 FPS native desktop GUI (`eframe`/`egui` + `wgpu`), a 7-stage human-gated orchestration pipeline, hybrid local/cloud LLM routing, sandboxed Model Context Protocol (MCP) tool bridges for CAD/EDA/Software/Solvers, and embedded Typst PDF compilation.
 
 ---
 
-## Why Vedi?
+## Why Vedix?
 
-Multi-domain engineering workflows typically break down across disconnected tools, opaque chat logs, unverified AI-generated geometry, and brittle manual documentation. Vedi addresses these gaps with a reproducible, local-first architecture:
+Multi-domain engineering workflows typically break down across disconnected tools, opaque chat logs, unverified AI-generated geometry, and brittle manual documentation. Vedix addresses these gaps with a reproducible, local-first architecture:
 
 - **7-Stage Human-Gated Pipeline & Decision Ledger** — Progresses linearly through *Idea Intake → Prior Art → Modifications & Trade-offs → Feasibility & Criticality → Domain Engineering → System Integration Audit → Master Engineering Packet*. Locked human decisions and a frozen cross-domain Interface Control Document (`CrossDomainIcdV2`) are injected downstream instead of raw chat history, preventing context drift.
 - **Immutable Iteration Branching & BLAKE3 CAS** — Revisiting an earlier stage freezes the current iteration (e.g., `v1.0`) and spawns a branched iteration (`v1.1`) in SQLite (WAL mode) with zero-duplication BLAKE3 content-addressed storage and structured diffing across ledgers, verification metrics, and parametric scripts.
@@ -38,8 +38,8 @@ Multi-domain engineering workflows typically break down across disconnected tool
 ### 1. Clone and Build the Rust Workspace
 
 ```bash
-git clone https://github.com/DrRedex/Vedi.git
-cd Vedi
+git clone https://github.com/DrRedex/Vedix.git
+cd Vedix
 cargo build --workspace
 ```
 
@@ -71,10 +71,10 @@ On startup, `eng-harness` initializes a local SQLite database and BLAKE3 artifac
 | :--- | :--- | :--- |
 | `HARNESS_DATA_DIR` | `.harness_data` | Directory for `harness.sqlite` and the BLAKE3 `cas/` store |
 | `HARNESS_MCP_CONFIG` | *(unset)* | Path to a custom TOML or JSON MCP server config (merged with workspace defaults) |
-| `VEDI_WORKSPACE_ROOT` | *(auto-detected)* | Explicit path to the repository root containing `mcp-servers/` |
-| `VEDI_ALLOW_UNSANDBOXED_DEV` | `0` | Set to `1` **only** on non-Linux hosts or nested CI where Linux `bwrap` namespaces are unavailable |
-| `VEDI_KICAD_CLI_PATH` | *(PATH lookup)* | Explicit path override for `kicad-cli` |
-| `VEDI_DOT_PATH` / `VEDI_MMDC_PATH` | *(PATH lookup)* | Explicit path overrides for Graphviz `dot` or Mermaid `mmdc` |
+| `VEDIX_WORKSPACE_ROOT` | *(auto-detected)* | Explicit path to the repository root containing `mcp-servers/` |
+| `VEDIX_ALLOW_UNSANDBOXED_DEV` | `0` | Set to `1` **only** on non-Linux hosts or nested CI where Linux `bwrap` namespaces are unavailable |
+| `VEDIX_KICAD_CLI_PATH` | *(PATH lookup)* | Explicit path override for `kicad-cli` |
+| `VEDIX_DOT_PATH` / `VEDIX_MMDC_PATH` | *(PATH lookup)* | Explicit path overrides for Graphviz `dot` or Mermaid `mmdc` |
 
 ---
 
@@ -99,7 +99,7 @@ kill_on_timeout = true
 [mcp.servers.solver]
 transport = "stdio"
 command = "./mcp-servers/solver/.venv/bin/python"
-args = ["-m", "vedi_mcp_solver.server"]
+args = ["-m", "vedix_mcp_solver.server"]
 cwd = "./mcp-servers/solver"
 auto_start = true
 call_timeout_ms = 300000
@@ -198,13 +198,13 @@ done
 - **System Architecture & Pipeline Design:** [`system_architecture_and_implementation_plan.md`](system_architecture_and_implementation_plan.md)
 - **MCP Tool, Sandbox & ICD Contracts:** [`CONTRACTS.md`](CONTRACTS.md)
 - **Prompt & Schema Manifest:** [`prompts/v1/manifest.json`](prompts/v1/manifest.json) and [`prompts/v1/icd_v2.schema.json`](prompts/v1/icd_v2.schema.json)
-- **Bug Reports & Feature Requests:** Open an issue on [GitHub Issues](https://github.com/DrRedex/Vedi/issues)
+- **Bug Reports & Feature Requests:** Open an issue on [GitHub Issues](https://github.com/DrRedex/Vedix/issues)
 
 ---
 
 ## Maintainers & Contributing
 
-Vedi is maintained by **Mohamed Faiz Padinjara Valappil** ([@DrRedex](https://github.com/DrRedex)) and the Engineering Harness Contributors.
+Vedix is maintained by **Mohamed Faiz Padinjara Valappil** ([@DrRedex](https://github.com/DrRedex)) and the Engineering Harness Contributors.
 
 Contributions are welcome via GitHub issues and pull requests. Before opening a PR, please ensure:
 

@@ -3,16 +3,16 @@ requires = ["hatchling>=1.24"]
 build-backend = "hatchling.build"
 
 [project]
-name = "vedi-mcp-solver"
+name = "vedix-mcp-solver"
 version = "0.1.0"
-description = "Fail-closed Gmsh/CalculiX/ngspice/OpenFOAM Tier 2 solver MCP server for Vedi WP7"
+description = "Fail-closed Gmsh/CalculiX/ngspice/OpenFOAM Tier 2 solver MCP server for Vedix WP7"
 requires-python = ">=3.11,<3.13"
 dependencies = [
-  "vedi-mcp-common",
+  "vedix-mcp-common",
 ]
 
 [project.scripts]
-vedi-mcp-solver = "vedi_mcp_solver.server:main"
+vedix-mcp-solver = "vedix_mcp_solver.server:main"
 
 [dependency-groups]
 dev = [
@@ -20,7 +20,7 @@ dev = [
 ]
 
 [tool.uv.sources]
-vedi-mcp-common = { path = "../common" }
+vedix-mcp-common = { path = "../common" }
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/vedi_mcp_solver"]
+packages = ["src/vedix_mcp_solver"]

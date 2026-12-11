@@ -171,7 +171,7 @@ def _rpc_session(requests: list[dict], extra_env: dict[str, str] | None = None) 
         env.update(extra_env)
     payload = "\n".join(json.dumps(r) for r in requests) + "\n"
     proc = subprocess.run(
-        [sys.executable, "-m", "vedi_mcp_sw.server"],
+        [sys.executable, "-m", "vedix_mcp_sw.server"],
         cwd=str(SERVER_ROOT),
         env=env,
         input=payload,
@@ -318,15 +318,15 @@ def test_sw_cross_ref_failures_and_missing_mmdc(tmp_path: Path) -> None:
     # 6. Missing mmdc -> TOOLCHAIN_MISSING (no fake Python layout fallback)
     r6 = _rpc_session(
         [{"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "sw_render_diagram_svg", "arguments": {"source": "graph TD; A-->B;", "format": "mermaid", "logical_name": "m", "staging_dir": str(staging_dir)}}}],
-        extra_env={"VEDI_MMDC_PATH": ""},
+        extra_env={"VEDIX_MMDC_PATH": ""},
     )[0]["result"]
     assert r6["isError"] is True and r6["structuredContent"]["error_code"] == "TOOLCHAIN_MISSING"
 
 
 def test_sw_rejects_foreign_object_svg() -> None:
     import pytest
-    from vedi_mcp_common import ToolError
-    from vedi_mcp_sw.diagram_svg import _validate_and_measure_svg
+    from vedix_mcp_common import ToolError
+    from vedix_mcp_sw.diagram_svg import _validate_and_measure_svg
 
     bad_svg = '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><foreignObject width="50" height="20"><div>hi</div></foreignObject></svg>'
     with pytest.raises(ToolError) as exc:

@@ -78,7 +78,7 @@ def build(p: Params) -> dict:
             {"x_mm": 20.0, "y_mm": 25.0, "size_mm": 0.6, "drill_mm": 0.3, "net": "GND"},
         ],
         "silk_graphics": [
-            {"kind": "text", "layer": "F.SilkS", "start_mm": [20.0, 8.0], "text": "VEDI REV1"},
+            {"kind": "text", "layer": "F.SilkS", "start_mm": [20.0, 8.0], "text": "VEDIX REV1"},
         ],
     }
 '''
@@ -90,7 +90,7 @@ def _rpc_session(requests: list[dict], extra_env: dict[str, str] | None = None) 
         env.update(extra_env)
     payload = "\n".join(json.dumps(r) for r in requests) + "\n"
     proc = subprocess.run(
-        [sys.executable, "-m", "vedi_mcp_eda.server"],
+        [sys.executable, "-m", "vedix_mcp_eda.server"],
         cwd=str(SERVER_ROOT),
         env=env,
         input=payload,
@@ -217,7 +217,7 @@ def test_eda_fail_on_drc_unconnected_and_missing_kicad_cli_no_fake_green(tmp_pat
                 },
             },
         }],
-        extra_env={"VEDI_KICAD_CLI_PATH": ""},
+        extra_env={"VEDIX_KICAD_CLI_PATH": ""},
     )[0]["result"]
     assert r_missing["isError"] is True
     assert r_missing["structuredContent"]["error_code"] == "TOOLCHAIN_MISSING"
@@ -237,7 +237,7 @@ def test_eda_fail_on_drc_unconnected_and_missing_kicad_cli_no_fake_green(tmp_pat
                 },
             },
         }],
-        extra_env={"VEDI_KICAD_CLI_PATH": ""},
+        extra_env={"VEDIX_KICAD_CLI_PATH": ""},
     )[0]["result"]
     assert r_warn["isError"] is False
     erc_drc = r_warn["structuredContent"]["erc_drc"]

@@ -3,17 +3,17 @@ requires = ["hatchling>=1.24"]
 build-backend = "hatchling.build"
 
 [project]
-name = "vedi-mcp-cad"
+name = "vedix-mcp-cad"
 version = "0.1.0"
-description = "CadQuery + OpenCASCADE headless parametric CAD MCP server for Vedi WP6"
+description = "CadQuery + OpenCASCADE headless parametric CAD MCP server for Vedix WP6"
 requires-python = ">=3.11,<3.13"
 dependencies = [
-  "vedi-mcp-common",
+  "vedix-mcp-common",
   "cadquery>=2.4.0",
 ]
 
 [project.scripts]
-vedi-mcp-cad = "vedi_mcp_cad.server:main"
+vedix-mcp-cad = "vedix_mcp_cad.server:main"
 
 [dependency-groups]
 dev = [
@@ -21,7 +21,7 @@ dev = [
 ]
 
 [tool.uv.sources]
-vedi-mcp-common = { path = "../common" }
+vedix-mcp-common = { path = "../common" }
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/vedi_mcp_cad"]
+packages = ["src/vedix_mcp_cad"]

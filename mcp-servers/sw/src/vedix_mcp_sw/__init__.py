@@ -1,4 +1,4 @@
-"""Vedi WP6 Software Architecture MCP server."""
+"""Vedix WP6 Software Architecture MCP server."""
 
 from .server import create_server, main
 

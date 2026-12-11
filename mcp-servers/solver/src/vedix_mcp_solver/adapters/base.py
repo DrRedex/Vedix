@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from vedi_mcp_common import StagedFileSpec, SandboxResult, run_in_sandbox, stage_artifacts
+from vedix_mcp_common import StagedFileSpec, SandboxResult, run_in_sandbox, stage_artifacts
 
 SERVER_ROOT = Path(__file__).resolve().parents[3]
 VENV_DIR = SERVER_ROOT / ".venv"

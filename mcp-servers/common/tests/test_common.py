@@ -1,4 +1,4 @@
-"""Unit tests for vedi-mcp-common."""
+"""Unit tests for vedix-mcp-common."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from blake3 import blake3
 
-from vedi_mcp_common import (
+from vedix_mcp_common import (
     INLINE_UTF8_MAX_BYTES,
     ErrorCode,
     StagedFileSpec,
@@ -128,7 +128,7 @@ def test_bwrap_sandbox_blocks_host_reads_outside_writes_and_network(tmp_path: Pa
     runner_dir = tmp_path / "runner"
     runner_dir.mkdir()
     venv_dir = Path(sys.prefix)
-    host_tmp_probe = Path("/tmp/vedi_common_escape_probe.txt")
+    host_tmp_probe = Path("/tmp/vedix_common_escape_probe.txt")
     if host_tmp_probe.exists():
         host_tmp_probe.unlink()
     (runner_dir / "probe.py").write_text(
@@ -137,7 +137,7 @@ from pathlib import Path
 
 # 1. Writing to read-only /usr outside /work must fail
 try:
-    Path("/usr/vedi_escape_test").write_text("nope")
+    Path("/usr/vedix_escape_test").write_text("nope")
     print("FAIL_WRITE_USR", file=sys.stderr)
     sys.exit(10)
 except OSError:
@@ -147,7 +147,7 @@ except OSError:
 Path({str(host_tmp_probe)!r}).write_text("sandbox_only")
 
 # 2. Real host home must not exist
-if Path("/home/faiz/Projects/Vedi/CONTRACTS.md").exists():
+if Path("/home/faiz/Projects/Vedix/CONTRACTS.md").exists():
     print("FAIL_HOST_VISIBLE", file=sys.stderr)
     sys.exit(11)
 

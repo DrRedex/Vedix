@@ -302,7 +302,7 @@ def _export_glb(
         raise ValueError("Tessellation produced zero triangles for GLB export")
 
     gltf_doc = {
-        "asset": {"version": "2.0", "generator": "vedi-mcp-cad"},
+        "asset": {"version": "2.0", "generator": "vedix-mcp-cad"},
         "scene": 0,
         "scenes": [{"nodes": list(range(len(nodes)))}],
         "nodes": nodes,
