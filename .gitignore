@@ -1,5 +1,7 @@
 # Rust build artifacts
 /target
+# Local runtime data (SQLite DB, BLAKE3 CAS store)
+.harness_data/
 # env forlder
 .env
 # Local OpenCode tooling
